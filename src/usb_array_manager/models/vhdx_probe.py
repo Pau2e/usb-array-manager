@@ -78,6 +78,8 @@ class VhdxProbeResult:
     benchmark: VhdxBenchmarkComparison | None = None
     source_identity: str = ""
     diagnostic_details: str = ""
+    cleanup_identity: dict | None = None
+    cleanup_attachment_identity: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +93,9 @@ class VhdxTogetherMember:
     cleanup_status: str
     leftover_path: str | None = None
     may_remain_attached: bool = False
+    cleanup_identity: dict | None = None
+    cleanup_attachment_identity: dict | None = None
+    source_identity: str = ""
 
 
 @dataclass(frozen=True, slots=True)

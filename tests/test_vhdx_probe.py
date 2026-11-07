@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from probe_attachment_fakes import capture_fake_probe_attachment
+
 from usb_array_manager.models.raid_backend import (
     NEEDS_ADMINISTRATOR,
     PROBE_FAILED,
@@ -28,6 +30,7 @@ from usb_array_manager.services.vhdx_probe import (
     _clean_process_output,
     probe_vhdx_backend,
 )
+from usb_array_manager.services.vhdx_write_target import IDENTITY_FIELDS
 
 
 def device(slot: int = 1, filesystem: str = "exFAT") -> StorageDevice:
@@ -72,15 +75,19 @@ class FakeRunner:
         self.reasons = reasons
         self.other_reason = other_reason
 
-    def create(self, path: Path, _size: int) -> None:
+    def create(self, path: Path, _size: int, *, created_file_callback=None) -> None:
         self.created = True
         self.created_size = _size
         path.write_bytes(b"temporary-vhdx")
+        if created_file_callback is not None:
+            created_file_callback(path)
 
     def attach(self, _path: Path, *, prepare_filesystem: bool) -> VhdxDiskInfo:
         self.prepare_filesystem = prepare_filesystem
         if self.attach_error:
             raise VhdxProbeError(self.attach_error)
+        if hasattr(self, "attachment_native"):
+            self.attachment_native.attached = True
         return VhdxDiskInfo(
             42,
             "VHDX-UNIQUE",
@@ -93,7 +100,16 @@ class FakeRunner:
             size_bytes=self.size_bytes,
             cannot_pool_reasons=self.reasons,
             other_cannot_pool_reason_description=self.other_reason,
+            storage_unique_id="VHDX-UNIQUE",
         )
+
+    def capture_probe_attachment(self, path, owner):
+        return capture_fake_probe_attachment(self, path, owner)
+
+    def prepare_performance_filesystem(self, path, disk, attachment):
+        attachment.revalidate()
+        self.prepare_filesystem = True
+        return replace(disk, volume_root="V:\\")
 
     def detach(self, _path: Path) -> None:
         self.detached = True
@@ -102,7 +118,7 @@ class FakeRunner:
 
 
 class PartialCreateFailureRunner(FakeRunner):
-    def create(self, path: Path, _size: int) -> None:
+    def create(self, path: Path, _size: int, *, created_file_callback=None) -> None:
         path.write_bytes(b"uncertain-partial-file")
         raise VhdxProbeError("create failed")
 
@@ -111,6 +127,10 @@ class VhdxProbeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        host = patch("usb_array_manager.services.vhdx_probe.HostWriteTarget",
+                     return_value=SimpleNamespace(root=self.root, revalidate=lambda: None))
+        host.start()
+        self.addCleanup(host.stop)
         self.settings = VhdxProbeSettings(
             vhdx_size_bytes=1024,
             free_space_reserve_bytes=0,
@@ -299,14 +319,15 @@ class VhdxProbeTests(unittest.TestCase):
         self.assertIn("Insufficient free space", result.explanation)
         self.assertFalse(runner.created)
 
-    def test_attach_failure_still_deletes_file(self) -> None:
+    def test_attach_failure_without_proven_attachment_preserves_file(self) -> None:
         runner = FakeRunner(attach_error="attach failed")
         result = self.run_probe(runner)
 
         self.assertEqual(result.status, PROBE_FAILED)
         self.assertIn("attach failed", result.explanation)
-        self.assertTrue(runner.detached)
-        self.assertIsNone(result.leftover_path)
+        self.assertFalse(runner.detached)
+        self.assertIn("UNPROVEN / INCOMPLETE", result.cleanup_status)
+        self.assertTrue(Path(result.leftover_path).exists())
 
     def test_detach_failure_reports_leftover_path(self) -> None:
         result = self.run_probe(FakeRunner(detach_error="detach failed"))
@@ -317,20 +338,13 @@ class VhdxProbeTests(unittest.TestCase):
         Path(result.leftover_path).unlink()
 
     def test_cleanup_failure_reports_leftover_path(self) -> None:
-        original_unlink = Path.unlink
-
-        def fail_vhdx(path: Path, *args, **kwargs):
-            if path.suffix == ".vhdx":
-                raise OSError("delete denied")
-            return original_unlink(path, *args, **kwargs)
-
-        with patch.object(Path, "unlink", fail_vhdx):
+        with patch("usb_array_manager.services.vhdx_probe.OwnedTemporaryFile.delete", side_effect=OSError("delete denied")):
             result = self.run_probe(FakeRunner())
 
         self.assertEqual(result.status, PROBE_FAILED)
         self.assertIn("FAILED to delete", result.cleanup_status)
         self.assertEqual(result.leftover_path, result.vhdx_path)
-        original_unlink(Path(result.leftover_path))
+        Path(result.leftover_path).unlink()
 
     def test_existing_test_filename_collision_is_never_overwritten(self) -> None:
         folder = self.root / TEST_FOLDER_NAME
@@ -729,50 +743,53 @@ SELECT      - Shifts the focus to an object.
             with self.assertRaisesRegex(VhdxProbeError, "File Backed Virtual"):
                 runner.attach(Path("probe.vhdx"), prepare_filesystem=False)
 
-    def test_performance_setup_receives_only_verified_virtual_disk(self) -> None:
+    def test_attach_cannot_prepare_before_attachment_receipt(self) -> None:
         runner = DiskPartVhdxRunner()
-        before = {0: self.disk(0, "SATA")}
-        virtual = self.disk(42)
-        after = {0: self.disk(0, "SATA"), 42: virtual}
         with (
-            patch.object(runner, "_run_diskpart", return_value="attached"),
-            patch.object(runner, "_enumerate_disks", side_effect=(before, after)),
-            patch.object(runner, "_inspect_attached_storage_disk", return_value=virtual),
-            patch.object(
-                runner,
-                "_prepare_filesystem",
-                return_value="V:\\",
-            ) as prepare,
+            patch.object(runner, "_run_diskpart") as dispatch,
+            patch.object(runner, "_enumerate_disks") as inventory,
         ):
-            detected = runner.attach(
-                Path("probe.vhdx"),
-                prepare_filesystem=True,
-            )
+            with self.assertRaisesRegex(VhdxProbeError, "confirmed attachment receipt"):
+                runner.attach(Path("probe.vhdx"), prepare_filesystem=True)
+            with self.assertRaisesRegex(VhdxProbeError, "confirmed attachment receipt"):
+                runner.create_and_attach(Path("probe.vhdx"), 8192 * 1024**2, prepare_filesystem=True)
+        dispatch.assert_not_called()
+        inventory.assert_not_called()
 
-        prepare.assert_called_once_with(virtual)
-        self.assertEqual(detected.volume_root, "V:\\")
-
-    def test_performance_letter_is_assigned_only_after_format_success(self) -> None:
+    def test_performance_uses_verified_volume_guid_after_format(self) -> None:
         runner = DiskPartVhdxRunner()
-        with patch.object(runner, "_run_powershell", return_value="V:\\") as run:
-            self.assertEqual(runner._prepare_filesystem(self.disk(42)), "V:\\")
-        script = run.call_args.args[0]
-        partition_line = next(line for line in script.splitlines() if "New-Partition" in line)
-        self.assertNotIn("AssignDriveLetter", partition_line)
-        self.assertLess(script.index("Format-Volume"), script.index("Add-PartitionAccessPath"))
-        self.assertIn("-AssignDriveLetter -ErrorAction Stop", script)
+        proof = dict.fromkeys(IDENTITY_FIELDS, "test-identity")
+        root = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\"
+        proof.update(volume_path=root, partition_guid="test-partition")
+        runner._write_targets["probe.vhdx"] = proof
+        with patch.object(runner, "_query_write_target", return_value=proof) as run:
+            self.assertEqual(runner._prepare_filesystem(Path("probe.vhdx")), root)
+        script = run.call_args.args[2]
+        self.assertNotIn("AssignDriveLetter", script)
+        self.assertNotIn("Add-PartitionAccessPath", script)
+        self.assertLess(script.index("Format-Volume"), script.index("verify-benchmark-volume"))
         self.assertIn("Format-Volume -FileSystem NTFS", script)
         self.assertIn("-Confirm:$false -ErrorAction Stop", script)
-        self.assertIn("Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.PartitionNumber", script)
-        self.assertLess(script.index("Refusing to initialize"), script.index("Initialize-Disk"))
-        self.assertLess(script.index("identity changed"), script.index("Initialize-Disk"))
+        self.assertNotIn("Get-Disk -Number", script)
+        self.assertLess(script.index("Assert-VhdxTarget -RequireRaw"), script.index("Initialize-Disk"))
+
+    def test_preparation_failure_shows_stage_and_reason_in_probe_summary(self) -> None:
+        runner = DiskPartVhdxRunner()
+        runner._write_targets["probe.vhdx"] = dict.fromkeys(IDENTITY_FIELDS, "test-identity")
+        detail = "VHDX preparation (inspect initialized GPT): Unexpected initialized VHDX partition count: 2"
+        failure = VhdxProbeError("Windows storage inspection failed.", details=detail + "\nFullyQualifiedErrorId: x")
+        with patch.object(runner, "_query_write_target", side_effect=failure), self.assertRaises(VhdxProbeError) as caught:
+            runner._prepare_filesystem(Path("probe.vhdx"))
+        self.assertEqual(str(caught.exception), detail)
+        self.assertEqual(caught.exception.details, failure.details)
 
     def test_performance_preparation_failure_propagates_to_existing_cleanup(self) -> None:
         runner = DiskPartVhdxRunner()
+        runner._write_targets["probe.vhdx"] = dict.fromkeys(IDENTITY_FIELDS, "test-identity")
         error = VhdxProbeError("Formatting failed")
         with patch.object(runner, "_run_powershell", side_effect=error):
             with self.assertRaisesRegex(VhdxProbeError, "Formatting failed"):
-                runner._prepare_filesystem(self.disk(42))
+                runner._prepare_filesystem(Path("probe.vhdx"))
 
     def test_powershell_clixml_is_reduced_to_readable_diagnostics(self) -> None:
         raw = (
@@ -1084,6 +1101,8 @@ SELECT      - Shifts the focus to an object.
                     ),
                 ),
                 patch.object(runner, "_run_diskpart") as diskpart,
+                patch("usb_array_manager.services.vhdx_probe.HostWriteTarget",
+                      return_value=SimpleNamespace(root=root, revalidate=lambda: None)),
             ):
                 result = probe_vhdx_backend(
                     device(),
@@ -1108,7 +1127,10 @@ class VhdxBackendAssessmentTests(unittest.TestCase):
         backend = VhdxStorageSpacesBackend()
         plan = SavedRaid10Plan(((1, 2), (3, 4)), "2026-10-10T10:00:00+00:00")
         devices = [device(slot) for slot in range(1, 5)]
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "usb_array_manager.services.vhdx_probe.HostWriteTarget",
+            return_value=SimpleNamespace(root=Path(directory), revalidate=lambda: None),
+        ):
             result = probe_vhdx_backend(
                 devices[0], root=Path(directory),
                 settings=VhdxProbeSettings(vhdx_size_bytes=1024, free_space_reserve_bytes=0),
@@ -1125,7 +1147,10 @@ class VhdxBackendAssessmentTests(unittest.TestCase):
         backend = VhdxStorageSpacesBackend()
         plan = SavedRaid10Plan(((1, 2), (3, 4)), "2026-10-10T10:00:00+00:00")
         devices = [device(slot) for slot in range(1, 5)]
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "usb_array_manager.services.vhdx_probe.HostWriteTarget",
+            return_value=SimpleNamespace(root=Path(directory), revalidate=lambda: None),
+        ):
             result = probe_vhdx_backend(
                 devices[0],
                 root=Path(directory),

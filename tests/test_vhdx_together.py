@@ -7,6 +7,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
+from probe_attachment_fakes import capture_fake_probe_attachment
 
 from test_batch_operations import device
 from usb_array_manager.models.vhdx_probe import VhdxDiskInfo
@@ -39,11 +40,29 @@ class FakeTogetherRunner:
         self.duplicate = duplicate
         self.detach_failure = detach_failure
         self.cancel = cancel
+        self.size_bytes = ELIGIBILITY_PROBE_BYTES
+        self.attachment_natives = {}
+        self.attachment_receipts = {}
+
+    def capture_probe_attachment(self, path, owner):
+        slot = int(path.stem.removeprefix("slot"))
+
+        def configure(native):
+            native.image_id = f"11111111-2222-3333-4444-{slot:012d}"
+            disk = self.attached[path]
+            native.number = disk.disk_number
+            native.unique_id = disk.storage_unique_id
+            native.attached = True
+            self.attachment_natives[path] = native
+
+        attachment = capture_fake_probe_attachment(self, path, owner, configure_native=configure)
+        self.attachment_receipts[path] = attachment
+        return attachment
 
     def _enumerate_disks(self):
         return {disk.disk_number: disk for disk in self.attached.values()}
 
-    def create(self, path, size):
+    def create(self, path, size, *, created_file_callback=None):
         slot = int(path.stem.removeprefix("slot"))
         self.events.append(("create", slot))
         if size != ELIGIBILITY_PROBE_BYTES:
@@ -51,6 +70,8 @@ class FakeTogetherRunner:
         path.write_bytes(b"tiny file representing expandable VHDX")
         if slot == self.create_failure:
             raise VhdxProbeError("injected creation failure after partial file")
+        if created_file_callback is not None:
+            created_file_callback(path)
 
     def attach(self, path, *, prepare_filesystem):
         if prepare_filesystem:
@@ -83,6 +104,9 @@ class FakeTogetherRunner:
         return result
 
     def detach(self, path):
+        raise AssertionError("Legacy pathname DiskPart detach must not be used")
+
+    def detach_native(self, path):
         slot = int(path.stem.removeprefix("slot"))
         self.events.append(("detach", slot))
         if slot == self.detach_failure:
@@ -100,6 +124,11 @@ class TogetherWorkflowTests(unittest.TestCase):
             self.roots[slot].mkdir()
         self.devices = tuple(device(slot) for slot in range(1, 5))
         self.progress = []
+        from types import SimpleNamespace
+        host = patch("usb_array_manager.services.vhdx_together.HostWriteTarget",
+                     side_effect=lambda d: SimpleNamespace(root=self.roots[d.slot], revalidate=lambda: None))
+        host.start()
+        self.addCleanup(host.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -143,24 +172,33 @@ class TogetherWorkflowTests(unittest.TestCase):
         self.assertEqual(len([event for event in runner.events if event[0] == "detach"]), 4)
         self.assert_clean()
 
-    def test_creation_failure_member_three_cleans_all_created_files(self):
+    def test_creation_failure_preserves_unproven_partial_file_and_cleans_owned_files(self):
         runner = FakeTogetherRunner(create_failure=3)
         result = self.run_validation(runner)
         self.assertEqual(result.status, "FAILED")
         self.assertIn("Slot 3 creation", result.explanation)
         self.assertEqual(runner.events, [("create", 1), ("create", 2), ("create", 3)])
         self.assertEqual(len(result.members), 4)
-        self.assert_clean()
+        member = result.members[2]
+        self.assertEqual(member.status, "CLEANUP FAILED")
+        self.assertIn("UNPROVEN / INCOMPLETE", member.cleanup_status)
+        self.assertIsNone(member.cleanup_identity)
+        self.assertTrue(Path(member.leftover_path).exists())
+        for slot in (1, 2, 4):
+            self.assertEqual(list(self.roots[slot].iterdir()), [])
 
-    def test_attachment_failure_member_four_cleans_every_attached_member(self):
+    def test_attachment_failure_member_four_retains_unconfirmed_member(self):
         runner = FakeTogetherRunner(attach_failure=4)
         result = self.run_validation(runner)
         self.assertEqual(result.status, "FAILED")
         self.assertIn("Slot 4 attachment", result.explanation)
         self.assertNotIn(("inspect", 4), runner.events)
-        self.assertEqual([slot for action, slot in runner.events if action == "detach"], [4, 3, 2, 1])
-        self.assertEqual(runner.attached, {})
-        self.assert_clean()
+        self.assertEqual([slot for action, slot in runner.events if action == "detach"], [3, 2, 1])
+        self.assertEqual({p.stem for p in runner.attached}, {"slot4"})
+        self.assertTrue(result.members[3].may_remain_attached)
+        self.assertTrue(Path(result.members[3].leftover_path).exists())
+        for slot in (1, 2, 3):
+            self.assertEqual(list(self.roots[slot].iterdir()), [])
 
     def test_duplicate_virtual_disk_mapping_aborts_before_shared_inspection(self):
         result = self.run_validation(FakeTogetherRunner(duplicate=True))
@@ -173,8 +211,11 @@ class TogetherWorkflowTests(unittest.TestCase):
         result = self.run_validation(runner)
         self.assertEqual(result.status, "FAILED")
         self.assertEqual([slot for action, slot in runner.events if action == "attach"], [1, 2, 3])
-        self.assertEqual([slot for action, slot in runner.events if action == "detach"], [3, 2, 1])
-        self.assert_clean()
+        self.assertEqual([slot for action, slot in runner.events if action == "detach"], [2, 1])
+        self.assertTrue(result.members[2].may_remain_attached)
+        self.assertTrue(Path(result.members[2].leftover_path).exists())
+        for slot in (1, 2, 4):
+            self.assertEqual(list(self.roots[slot].iterdir()), [])
 
     def test_pre_existing_file_is_never_deleted_or_overwritten(self):
         folder = self.roots[3] / TEST_FOLDER_NAME / "together-test-token"
@@ -211,15 +252,17 @@ class TogetherWorkflowTests(unittest.TestCase):
             self.assertEqual(list(self.roots[slot].iterdir()), [])
 
     def test_delete_failure_reports_leftover_but_detaches_all_members(self):
-        original = Path.unlink
+        from usb_array_manager.services.temporary_file_owner import OwnedTemporaryFile
 
-        def unlink(path, *args, **kwargs):
-            if path.name == "slot2.vhdx":
+        original = OwnedTemporaryFile.delete
+
+        def delete(owner):
+            if owner.path.name == "slot2.vhdx":
                 raise PermissionError("injected delete failure")
-            return original(path, *args, **kwargs)
+            return original(owner)
 
         runner = FakeTogetherRunner()
-        with patch.object(Path, "unlink", unlink):
+        with patch.object(OwnedTemporaryFile, "delete", delete):
             result = self.run_validation(runner)
         self.assertEqual(result.status, "FAILED")
         self.assertIsNotNone(result.members[1].leftover_path)
@@ -311,21 +354,34 @@ class TogetherWorkflowTests(unittest.TestCase):
         self.assert_clean()
 
     def test_missing_host_during_rollback_reports_file_as_unverified_leftover(self):
+        from usb_array_manager.services.temporary_file_owner import (
+            FileOwnershipError,
+            OwnedTemporaryFile,
+        )
+
         runner = FakeTogetherRunner(create_failure=3)
         create = runner.create
-        offline_root = self.root / "offline-member1"
+        identity = OwnedTemporaryFile._identity
+        offline = False
 
-        def create_with_missing_host(path, size):
+        def lookup(owner, handle):
+            if offline and owner.path.name == "slot1.vhdx":
+                raise FileOwnershipError("Host disappeared; device is not ready")
+            return identity(owner, handle)
+
+        def create_with_missing_host(path, size, *, created_file_callback=None):
+            nonlocal offline
             if path.stem == "slot3":
-                self.roots[1].rename(offline_root)
-            create(path, size)
+                offline = True
+            create(path, size, created_file_callback=created_file_callback)
 
         runner.create = create_with_missing_host
-        result = self.run_validation(runner)
+        with patch.object(OwnedTemporaryFile, "_identity", lookup):
+            result = self.run_validation(runner)
         self.assertEqual(result.status, "FAILED")
-        self.assertEqual(result.members[0].status, "CLEANUP FAILED")
+        self.assertEqual(result.members[0].status, "CLEANUP FAILED", result.explanation)
         self.assertIsNotNone(result.members[0].leftover_path)
-        self.assertTrue(any(offline_root.rglob("slot1.vhdx")))
+        self.assertTrue(Path(result.members[0].leftover_path).exists())
 
 
 def shutil_usage(free):

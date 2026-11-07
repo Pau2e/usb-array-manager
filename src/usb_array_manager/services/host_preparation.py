@@ -14,13 +14,16 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from usb_array_manager.services.application_logging import logged_operation, run_logged, logged_callback
+
 from usb_array_manager.models.storage_device import StorageDevice
+from usb_array_manager.services.state_file import StateFile, StateSnapshot
+from usb_array_manager.services.host_capacity import capacity_problem, capacity_description
 from usb_array_manager.services.host_health import (
     DIRTY_FORMAT_REVIEW,
     dirty_format_exception,
@@ -162,20 +165,9 @@ def check_target(
         raise PreparationError(
             "Unexpected or inconsistent host filesystem. Only FAT32 is migratable in v0.8.0."
         )
-    if (
-        not volume.capacity_bytes
-        or not target.capacity_bytes
-        or not (
-            target.capacity_bytes * 9 // 10
-            <= volume.capacity_bytes
-            <= target.capacity_bytes
-        )
-        or volume.free_bytes is None
-        or not 0 <= volume.free_bytes <= volume.capacity_bytes
-    ):
-        raise PreparationError(
-            "Host capacity/free space is unknown or inconsistent with the physical member."
-        )
+    problem = capacity_problem(target)
+    if problem:
+        raise PreparationError(problem)
     for item in devices:
         if item is original_target or not item.is_connected:
             continue
@@ -238,15 +230,15 @@ class PreparationStore:
         self.path = path
 
     def load(self) -> dict:
-        if not self.path.exists():
-            return {
-                "schema_version": 1,
-                "generation": 0,
-                "members": {},
-                "validation": None,
-            }
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = StateFile(self.path).read(
+                {
+                    "schema_version": 1,
+                    "generation": 0,
+                    "members": {},
+                    "validation": None,
+                }
+            )
             if (
                 not isinstance(data, dict)
                 or data.get("schema_version") != 1
@@ -280,21 +272,15 @@ class PreparationStore:
             ) from error
 
     def save(self, data: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(self.path.name + f".{uuid.uuid4().hex}.tmp")
         try:
-            with temporary.open("x", encoding="utf-8") as output:
-                json.dump(data, output, indent=2)
-                output.write("\n")
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, self.path)
+            state = StateFile(self.path)
+            if not isinstance(data, StateSnapshot):
+                data = state.draft(data)
+            state.commit(data)
         except OSError as error:
             raise PreparationError(
                 f"Could not persist preparation stage: {error}"
             ) from error
-        finally:
-            temporary.unlink(missing_ok=True)
 
     @contextmanager
     def exclusive(self):
@@ -484,6 +470,7 @@ if (@($formatted).Count -ne 1 -or $formatted.FileSystem -ine 'NTFS' -or $formatt
 
 
 class WindowsHostFormatter:
+    @logged_operation
     def format(
         self,
         target: StorageDevice,
@@ -524,7 +511,7 @@ class WindowsHostFormatter:
         with tempfile.TemporaryDirectory(prefix="usb-host-preparation-") as folder:
             script_path = Path(folder) / "prepare.ps1"
             script_path.write_text(script, encoding="utf-8-sig")
-            result = subprocess.run(
+            result = run_logged(
                 [
                     "powershell.exe",
                     "-NoProfile",
@@ -578,10 +565,10 @@ class HostPreparationService:
     def inspect(
         self, slot: int, devices: list[StorageDevice], *, ntfs=False
     ) -> StorageDevice:
-        proof = self.identity_reconciliation(slot, devices)
+        proof = self.identity_reconciliation(slot, devices, allow_connection=ntfs)
         if proof.result != PROVEN:
             raise PreparationError(f"{proof.result}: {proof.reason}")
-        reference = self.slots.preparation_reference(slot)
+        reference = replace(proof.target, slot=slot) if ntfs else self.slots.preparation_reference(slot)
         return check_target(
             slot,
             reference,
@@ -590,7 +577,13 @@ class HostPreparationService:
             protected=self.protected,
         )
 
-    def identity_reconciliation(self, slot: int, devices: list[StorageDevice]):
+    def identity_reconciliation(self, slot: int, devices: list[StorageDevice], *, allow_connection=True):
+        from usb_array_manager.services.host_connection import authorized_reference
+
+        reference, connection_authorized = (
+            authorized_reference(self, slot, devices) if allow_connection
+            else (self.slots.preparation_reference(slot), False)
+        )
         record = self.slots.preparation_record(slot)
         references = tuple(
             self.slots.preparation_reference(other)
@@ -598,11 +591,11 @@ class HostPreparationService:
         )
         saved = {
             "identity": record.get("identity"),
-            "reference_source": "explicit recorded proof"
+            "reference_source": "explicit NTFS connection recheck" if connection_authorized else "explicit recorded proof"
             if record.get("preparation_identity")
             else "preserved snapshot / legacy",
             "reference": {
-                field: getattr(self.slots.preparation_reference(slot), field)
+                field: getattr(reference, field)
                 for field in (
                     *STRONG_FIELDS,
                     "serial_number",
@@ -613,12 +606,24 @@ class HostPreparationService:
         }
         return reconcile_physical(
             slot,
-            self.slots.preparation_reference(slot),
+            reference,
             devices,
             other_references=references,
-            legacy=not bool(record.get("preparation_identity")),
+            legacy=not (connection_authorized or bool(record.get("preparation_identity"))),
             saved_record=saved,
         )
+
+    def review_connection(self, slot, devices):
+        from usb_array_manager.services.host_connection import review_connection
+
+        return review_connection(self, slot, devices)
+
+    @logged_operation
+    def approve_connection(self, review, phrase, log=lambda message: None):
+        log = logged_callback('Host preparation', log)
+        from usb_array_manager.services.host_connection import approve_connection
+
+        return approve_connection(self, review, phrase, log)
 
     def exclusion_diagnostic(self, proof) -> str:
         if proof.result != PROVEN:
@@ -639,8 +644,10 @@ class HostPreparationService:
             "System/boot=False alone cannot establish this exclusion."
         )
 
+    @logged_operation
     def record_identity(self, slot: int, log=lambda message: None) -> StorageDevice:
         """User-requested, non-destructive metadata upgrade; never implicit in scans."""
+        log = logged_callback('Host preparation', log)
         with self.store.exclusive():
             devices = self.detector()
             result = self.identity_reconciliation(slot, devices)
@@ -737,8 +744,10 @@ class HostPreparationService:
         record["events"].append({"at": now(), "status": status, "detail": detail})
         self.store.save(data)
 
+    @logged_operation
     def recheck(self, slot: int, log=lambda message: None) -> StorageDevice:
         """Explicit read-only review after failure or discovery of an NTFS host."""
+        log = logged_callback('Host preparation', log)
         with self.store.exclusive():
             devices = self.detector()
             try:
@@ -761,11 +770,14 @@ class HostPreparationService:
             log(
                 f"Slot {slot}: {status}; volume={target.host_volumes[0].identity}; capacity/free={target.host_volumes[0].capacity_bytes}/{target.host_volumes[0].free_bytes}."
             )
+            log(f"Slot {slot}: {capacity_description(target)}")
             return target
 
+    @logged_operation
     def prepare(
         self, confirmation: PreparationConfirmation, log=lambda message: None
     ) -> StorageDevice:
+        log = logged_callback('Host preparation', log)
         confirmation.check()
         slot = confirmation.target.slot
         with self.store.exclusive():
@@ -848,12 +860,8 @@ class HostPreparationService:
                     log(
                         f"Slot {slot}: REVALIDATING; freshly observed GUID={prepared.host_volumes[0].identity}; filesystem={prepared.host_volumes[0].filesystem}."
                     )
-                    old = current.host_volumes[0]
                     volume = prepared.host_volumes[0]
-                    if abs(volume.capacity_bytes - old.capacity_bytes) > 256 * 1024**2:
-                        raise PreparationError(
-                            "Post-format capacity changed unexpectedly; manual review required."
-                        )
+                    log(f"Slot {slot}: {capacity_description(prepared)}")
                     self._record(
                         slot,
                         "PREPARED",

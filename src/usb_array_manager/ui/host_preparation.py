@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager.services.host_preparation import PreparationConfirmation
+from usb_array_manager.services.application_logging import log_event, log_exception
 from usb_array_manager.services.host_health import (
     DIRTY_FORMAT_REVIEW,
     dirty_format_exception,
@@ -137,20 +138,62 @@ class HostConfirmationDialog(QDialog):
         )
 
 
+class HostConnectionDialog(QDialog):
+    def __init__(self, review, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Review NTFS host connection")
+        self.resize(720, 460)
+        self.review = review
+        layout = QVBoxLayout(self)
+        description = QLabel(
+            "Confirm this previously approved USB connection for the same NTFS host. "
+            "This saves a host recheck on this computer; it does not format or write to the USB. "
+            "Previous four-member validation expires. Production files still require their own verification."
+        )
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setPlainText(
+            f"Original Container ID: {review.original['container_id']}\n"
+            f"Same saved NTFS volume: {review.volume}\n\n"
+            + member_details(review.target, "CONNECTION REVIEW", "Already-approved logical slot connection; fresh physical/volume proof required after confirmation.")
+        )
+        layout.addWidget(details)
+        layout.addWidget(QLabel(f"Type RECHECK SLOT {review.slot} to confirm:"))
+        self.phrase = QLineEdit()
+        layout.addWidget(self.phrase)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+        self.phrase.textChanged.connect(lambda text: buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(text == f"RECHECK SLOT {review.slot}"))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class HostPreparationThread(QThread):
     completed = Signal(object)
     failed = Signal(str)
     progress = Signal(str)
 
     def __init__(
-        self, service, slot, confirmation=None, parent=None, *, identity_only=False
+        self, service, slot, confirmation=None, parent=None, *, identity_only=False,
+        connection_review=None, connection_phrase="",
     ):
         super().__init__(parent)
         self.service, self.slot, self.confirmation = service, slot, confirmation
         self.identity_only = identity_only
+        self.connection_review, self.connection_phrase = connection_review, connection_phrase
 
     def run(self):
+        action = "NTFS connection review" if self.connection_review is not None else "legacy identity recording" if self.identity_only else "confirmed preparation" if self.confirmation else "read-only recheck"
+        log_event("Host preparation worker", f"Slot {self.slot}: started {action}.")
         try:
+            if self.connection_review is not None:
+                result = self.service.approve_connection(self.connection_review, self.connection_phrase, self.progress.emit)
+                log_event("Host preparation worker", f"Slot {self.slot}: completed {action}: {result!r}")
+                self.completed.emit(result)
+                return
             result = (
                 self.service.record_identity(self.slot, self.progress.emit)
                 if self.identity_only
@@ -161,8 +204,10 @@ class HostPreparationThread(QThread):
                 )
             )
         except Exception as error:
+            log_exception("Host preparation worker", f"Slot {self.slot}: {action} failed.", error)
             self.failed.emit(str(error))
         else:
+            log_event("Host preparation worker", f"Slot {self.slot}: completed {action}: {result!r}")
             self.completed.emit(result)
 
 
@@ -171,6 +216,7 @@ class HostPreparationPage(QWidget):
     recheck_requested = Signal(int)
     validation_requested = Signal()
     identity_requested = Signal(int)
+    connection_requested = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -181,6 +227,7 @@ class HostPreparationPage(QWidget):
         self._identity_diagnostics = {}
         self._health_diagnostics = {}
         self._recordable_slots = set()
+        self._connection_slots = set()
         layout = QVBoxLayout(self)
         warning = QLabel(
             "HOST PREPARATION — DESTRUCTIVE, ONE MEMBER AT A TIME\n"
@@ -243,6 +290,9 @@ class HostPreparationPage(QWidget):
         harmless.addWidget(self.identity_button)
         harmless.addStretch()
         layout.addLayout(harmless)
+        self.connection_button = QPushButton("Review NTFS host connection (no USB changes)…")
+        self.connection_button.clicked.connect(lambda: self._request("connection", self.connection_requested))
+        layout.addWidget(self.connection_button)
         layout.addSpacing(16)
         self.prepare_button = QPushButton(
             "Review selected FAT32 host for destructive preparation…"
@@ -272,7 +322,8 @@ class HostPreparationPage(QWidget):
         self.availability.setWordWrap(True)
         layout.addWidget(self.availability)
         self.capabilities = QLabel(
-            "Production VHDX creation / Storage Spaces deployment / final volume / startup attachment:\n"
+            "Production VHDX file creation and verification: separate Production VHDX files tab (typed confirmation).\n"
+            "Storage Spaces deployment / final volume / startup attachment:\n"
             "NOT IMPLEMENTED IN THIS VERSION. Deployment commands remain PREVIEW ONLY."
         )
         self.capabilities.setWordWrap(True)
@@ -282,6 +333,7 @@ class HostPreparationPage(QWidget):
             "recheck": self.recheck_button,
             "identity": self.identity_button,
             "validation": self.validate_button,
+            "connection": self.connection_button,
         }
         self._button_labels = {
             name: button.text() for name, button in self._action_buttons.items()
@@ -317,6 +369,7 @@ class HostPreparationPage(QWidget):
             "identity": "Recording proven identity",
             "prepare": "Reviewing destructive preparation",
             "validation": "Reviewing 4-member validation",
+            "connection": "Reviewing NTFS host connection",
         }[action]
         message = f"Slot {slot}: {text}…" if slot else text + "…"
         self._action_buttons[action].setText(text + "…")
@@ -383,6 +436,10 @@ class HostPreparationPage(QWidget):
         self._health_diagnostics = dict(diagnostics)
         self._selection()
 
+    def set_connection_reviews(self, slots):
+        self._connection_slots = set(slots)
+        self._selection()
+
     def _selection(self):
         available = not (self._busy or self._scanning or self._active_action)
         row = self._rows.get(self.selected_slot())
@@ -397,6 +454,11 @@ class HostPreparationPage(QWidget):
         )
         self.identity_button.setEnabled(
             available and self.selected_slot() in self._recordable_slots
+        )
+        self.connection_button.setEnabled(available and self.selected_slot() in self._connection_slots)
+        self.connection_button.setToolTip(
+            "Requires a previously approved slot connection and the same saved NTFS Volume GUID. "
+            "Review the selected member and type its confirmation; identity is checked again before saving."
         )
         self.health_details.setPlainText(
             self._health_diagnostics.get(

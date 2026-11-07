@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from usb_array_manager.models.saved_raid10_plan import SavedRaid10Plan
-
+from usb_array_manager.services.state_file import StateFile
 
 SCHEMA_VERSION = 1
 
@@ -23,14 +22,19 @@ def default_raid10_plan_path() -> Path:
 class Raid10PlanStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or default_raid10_plan_path()
+        self._snapshot = None
 
     def load(self) -> SavedRaid10Plan | None:
-        if not self.path.exists():
-            return None
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            return _plan_from_data(data)
+            data = StateFile(self.path).read({})
+            if data._revision is None:
+                self._snapshot = data
+                return None
+            plan = _plan_from_data(data)
+            self._snapshot = data
+            return plan
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+            self._snapshot = None
             raise Raid10PlanStoreError(
                 f"Could not read RAID10 plan: {self.path}"
             ) from error
@@ -46,23 +50,19 @@ class Raid10PlanStore:
             saved_at=saved_at or datetime.now(timezone.utc).isoformat(),
         )
         _validate_plan(plan)
-        data: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "saved_at": plan.saved_at,
-            "pairs": [[first, second] for first, second in plan.pairs],
-        }
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary_path = self.path.with_suffix(".tmp")
-            with temporary_path.open("w", encoding="utf-8", newline="\n") as file:
-                json.dump(data, file, indent=2, ensure_ascii=False)
-                file.write("\n")
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary_path, self.path)
-        except OSError as error:
+            if self._snapshot is None:
+                self.load()
+            data: dict[str, Any] = {
+                **self._snapshot,
+                "schema_version": SCHEMA_VERSION,
+                "saved_at": plan.saved_at,
+                "pairs": [[first, second] for first, second in plan.pairs],
+            }
+            StateFile(self.path).commit(self._snapshot, data)
+        except (OSError, ValueError, TypeError) as error:
             raise Raid10PlanStoreError(
-                f"Could not save RAID10 plan: {self.path}"
+                f"Could not save RAID10 plan: {self.path}: {error}"
             ) from error
         return plan
 

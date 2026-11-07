@@ -2,7 +2,173 @@
 
 ## Current version
 
-**v0.8.0**
+**v0.8.1**
+
+Checkpoint, 2026-11-07. Temporary performance probes completed on all four
+USB members after the GPT preparation fix. The host connection review and
+post-format four-member validation also completed with all hosts PREPARED and
+all temporary disks detached and deleted. Production deployment is preview only.
+The production manifest references four VHDX files missing at their saved paths.
+
+Open review findings, in priority order:
+
+1. Check the durable temporary cleanup journal before dispatching a host format.
+2. Enforce the same cleanup block on production review, creation and attachment.
+3. Show post-format READY only after the corresponding validation receipt is saved.
+4. Offer NTFS connection review for eligible members in NEEDS REVIEW.
+5. Preserve the original NTFS Volume GUID failure when reporting a host recheck.
+
+Temporary cleanup / Recheck fix (2026-11-06): the latest user log rejected an
+incomplete historical receipt immediately, before live absence queries. Native
+read-only inspection of the exact saved file identity proved that info version 2
+matched the VHDX DataWriteGuid, while version 14 (VirtualDiskId) matched the saved
+native ID. Treating the write-dependent identifier as immutable caused the false
+image_id change during performance preparation.
+
+Temporary probe Python and embedded C# readers now consistently use version 14,
+with an explicit VHDX_VIRTUAL_DISK_ID marker. Legacy production manifest readers
+retain version 2; no persisted identities were migrated. The probe orchestrator
+confirms the original attachment before performance filesystem preparation, and
+preserves its disk receipt when preparation fails. Native/file/mapping checks
+still reject actual identity changes before writes, detach or deletion.
+
+Recheck retains the existing background worker and strict absence checks, adds
+progress and persistent actionable details, avoids reading the worker-held state
+lock on the GUI thread, and replaces stale result text when the blocker changes.
+It does not rewrite state on a no-op check or claim fresh absence verification.
+
+Validation: 809 distinct tests passed across the complete suite and corrective
+environment reruns. Native Windows device-message/layout tests require the
+Windows Qt platform; subprocess tests require src/tests on PYTHONPATH. Initial
+offscreen/harness failures are retained in the task logs. Added regressions cover
+stable-ID namespaces, performance lifecycle, evidence failures, and async UI.
+The reviewed single-probe source pin was updated for the lifecycle change; other
+backend/host-formatting source pins are unchanged. No live storage writes ran.
+
+At 02:02 Bangkok time the legacy Slot 1 file still existed and its stable VHDX
+ID matched. At 08:09 the original NTFS record was absent on the proven volume.
+The authorized recovery for 32cd10ffadf84edcbbcdb546e9f51877 verified that
+absence twice, bracketed the physical inventory with two empty native local
+loopback enumerations and confirmed all eight disks across Windows providers.
+The recovery added evidence bound to the original operation. All 37 records now
+resolve after reload. The recovery and related checks passed 116 targeted tests.
+In a UI fixture using a copy of the recovered state, the cleanup blocker cleared
+and Probe was enabled. The pre-recovery backup is before_absent_recovery_20261106_080938.zip.
+The four production VHDX paths in the manifest were separately observed absent
+from the four available USB volumes on 2026-11-06.
+
+Background inventory UX/state fix (2026-10-17): the periodic timer and hardware
+notifications previously invoked the manual scan path, disabling action controls.
+Every completed scan reset both table models/slot selectors and scheduled another
+foreground production inspection even when inventory was identical. That caused
+visible flicker and repeated readiness/verification reevaluation. Polling itself
+did not intentionally increment saved preparation/verification generations.
+
+Polling now publishes one complete immutable inventory payload plus private read-only
+production-file observations. Identical/order-only results bypass all model/page/
+proof updates. Field changes update existing rows/widgets; selection, tabs and scroll
+positions survive. The last-check timestamp is subtle; background scans do not set
+the global busy/scanning state. A manual refresh keeps the explicit scanning UI.
+
+All operation types defer new polls; an operation epoch rejects results collected
+across a job boundary, including jobs that finished before the result arrived.
+Action handlers accept clicks during ordinary polling and retain their own fresh
+identity/safety checks. Material host changes explain the changed inputs and clear
+dependent four-member evidence. File ownership, write/size or attachment changes
+clear only production verification and report fresh current file decisions.
+Lightweight observations never establish new host/ownership/CanPool proof; changed
+positive evidence goes through the existing full read-only reconciler.
+
+Verification: **377 tests passed** in 142.051 seconds, including fifteen added
+polling regressions. Compilation, focused static checks and whitespace checks
+passed; frozen probe/backend/Host Preparation hashes match the baseline. Tests
+used simulated storage and temporary PC state; no real storage operations ran.
+
+Production state reconciliation / explicit resume fix (2026-10-16): read-only
+inspection now checks every authoritative file even for interrupted manifests.
+Counts and member status distinguish current native/file ownership proof from
+historical creation records. A stale member state cannot hide recorded/proven
+creation, and older queued reports cannot regress the displayed manifest.
+
+Explicit RESUME PRODUCTION VHDXS review binds the exact manifest digest/generation,
+preserved and missing slots, fresh physical/volume proofs, current-session probe
+proof and recalculated common size. Execution repeats those checks, preserves all
+owned members and creates only never-created absent targets, then runs the existing
+production shared verification and detach workflow. Foreign/changed/attached files,
+missing previously owned members and changed size/manifest fail closed. Complete
+interrupted sets offer explicit verification only; no recreation or automatic repair.
+
+The current live manifest had advanced past the originally reported three-member
+snapshot by the time it was inspected: it records all four created, simultaneous
+CanPool=True, clean detach and READY. A fresh native read-only audit independently
+proved all four current file identities/UUIDs and detached state, with saved-state
+bytes unchanged. The new process correctly displays STALE (explicit verification
+required), 4/4 current owned files and no resume action. No real creation, attachment,
+detach or pool operation was run while implementing this fix.
+
+Fix validation: **362 tests passed**, including 17 added reconciliation/resume
+regressions. Final UI checks additionally passed after tightening the inspection
+eligibility display. Compilation, focused static checks and whitespace checks
+passed. Frozen source hashes still match. Real resume was not executed; its
+creation/verification/failure behavior was exercised with simulated owned files.
+
+Implemented the production-file milestone: separate GUI workflow, explicit review
+and typed creation confirmation, current-session prerequisite gate, fresh common
+sizing, authoritative Volume GUID paths, collision refusal, sequential expandable
+raw VHDX creation, durable PC ownership manifest, exact four-member shared CanPool
+verification, and session-owned detach with persistent files retained.
+
+Native Windows Virtual Disk APIs implement only file creation and temporary
+attachment. Strong native UUID/file ownership and current image-to-Get-Disk-to-
+Get-PhysicalDisk relationships exclude unrelated and physical USB disks. No pool,
+mirror, partition, initialization, format or startup integration was added.
+Failures stop and retain artifacts for review; no automatic deletion or retry.
+
+Startup reads and checks saved files without attaching. Restart invalidates
+session verification; complete owned sets require explicit verification. Host,
+Volume GUID, file, size, plan or health changes invalidate readiness. The UI shows
+separate created/verified/detached counts and future deployment remains PREVIEW ONLY.
+Workers give immediate progress and serialize storage actions. Worker-supplied
+manifest snapshots and synchronized atomic PC metadata access avoid Windows
+sharing races without retrying persistent operations.
+
+Verification: **345 tests passed**. Tests cover domain safety, native API layouts,
+mocked read-only Windows queries, failure/detach cleanup, manifest concurrency and
+asynchronous GUI behavior. The frozen temporary probe, four-member probe workflow,
+backend and Host Preparation service match the pre-v0.8.1 SHA256 baseline exactly.
+No real production VHDX creation/attachment or Storage Spaces operation ran; actual
+hardware execution remains behind the user's explicit GUI confirmation.
+
+## Known-good v0.8.0 baseline and earlier audits
+
+Post-format reconciliation fix: all four real hosts are now NTFS / Healthy and
+**4/4 PREPARED**, after explicit read-only rechecks and a final fresh inventory.
+The failing condition was volume.capacity_bytes <= Win32_DiskDrive.Size. Actual
+NTFS volumes exceeded that smaller provider value by 2,652,160 bytes (Slots 1/2/4)
+or 5,075,968 (Slot 3), while fitting their current Get-Disk.Size/partition bounds.
+Free space was valid throughout; it was not required to equal physical capacity.
+
+host_capacity.py now shares capacity/free validation with production planning:
+prefer the uniquely associated current Get-Disk.Size with source/disk/count proof,
+require positive measured capacity and 0 <= free <= volume capacity, block unknown,
+contradictory or excessive values. Saved physical capacity and all identity rules
+remain unchanged. Production sizing uses current usable volume capacity and retains
+its growth/overhead/reserve check. Old FAT32 percentage and fixed 256 MiB before/
+after assumptions no longer approve/reject freshly observed NTFS completion.
+The production UI includes exact Host Preparation reconciliation decisions, so a
+latched NEEDS REVIEW cannot be omitted from overall readiness. Recovery preserves
+failure history and requires read-only Recheck; it never marks failed work complete
+merely because NTFS exists. Fresh physical/GUID/NTFS/health/exclusion checks must pass.
+
+Verification: **301 tests passed**, including ten new post-format regressions and
+both-view UI recovery. Compile/static/whitespace checks passed. Live recovery first
+proved all protected paths reside on disk 3, outside USB disks 4–7; backed up the
+PC preparation file; rechecked each member; recorded PREPARED; and re-enumerated to
+confirm all four. slots.json bytes were verified unchanged. No real format, repair,
+VHDX lifecycle or Storage Spaces operation ran. A new VHDX validation receipt was
+not fabricated or imported; existing session-validation behavior remains frozen.
+
+The earlier audits below record historical states before the user's formatting.
 
 Host Preparation interaction fix: enabled buttons previously disagreed with the
 handlers' inventory-scan guard, causing enabled clicks to be silently discarded.

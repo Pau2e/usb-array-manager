@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from usb_array_manager.models.saved_raid10_plan import SavedRaid10Plan
 from usb_array_manager.models.storage_device import HostVolume, StorageDevice
+from usb_array_manager.services.host_capacity import capacity_problem, usable_host_capacity
 
 GIB = 1024**3
 ALIGNMENT = 256 * 1024**2
@@ -45,6 +46,22 @@ class ProductionPlan:
     preview: str
 
 
+def with_preparation_readiness(plan: ProductionPlan, statuses: dict[int, tuple[str, str]]) -> ProductionPlan:
+    """The UI uses the exact same current slot decisions in both readiness views."""
+    ready = set(statuses) == {1, 2, 3, 4} and all(status == "PREPARED" for status, _ in statuses.values())
+    detail = ("4/4 PREPARED — current physical/NTFS/health/exclusion/capacity proof agrees with Host Preparation."
+              if ready else "; ".join(f"Slot {slot}: {status}: {reason}" for slot, (status, reason) in sorted(statuses.items()) if status != "PREPARED")
+              or "Four current preparation decisions are required.")
+    check = ReadinessCheck("Host Preparation reconciliation", "READY" if ready else "BLOCKED", detail)
+    preview = plan.preview
+    if not ready:
+        preview = preview.replace(f"Production prerequisites: {plan.status}", "Production prerequisites: BLOCKED")
+        if not preview.startswith("PREVIEW ONLY — BLOCKED"):
+            preview = "PREVIEW ONLY — BLOCKED — DO NOT EXECUTE\n" + preview
+        preview += "\nHost Preparation reconciliation: BLOCKED — " + detail
+    return replace(plan, status=plan.status if ready else "BLOCKED", checks=(*plan.checks, check), preview=preview)
+
+
 def validation_fingerprint(device: StorageDevice) -> tuple:
     """Letters/free space may change; physical host layout may not."""
     return (
@@ -69,12 +86,17 @@ def plan_production(
     checks: list[ReadinessCheck] = []
     members: list[ProductionMember] = []
     blockers = list(safety_blockers)
+    capacity_problems = []
     if plan is None or len(plan.slots) != 4 or set(plan.slots) != {1, 2, 3, 4}:
         blockers.append("A saved four-member plan is required.")
     disk_numbers = [device.disk_number for _, _, device in selected]
     if len(disk_numbers) != 4 or None in disk_numbers or len(set(disk_numbers)) != 4:
         blockers.append("Four distinct current physical disk numbers are required in addition to persistent identity.")
     for slot, _pair, device in sorted(selected):
+        problem = capacity_problem(device)
+        if problem:
+            capacity_problems.append(f"Slot {slot}: {problem}")
+            blockers.append(f"Slot {slot}: {problem}")
         if device.is_read_only is True or device.is_offline is True:
             blockers.append(f"Slot {slot} is read-only or offline.")
         if (device.bus_type or "").casefold() != "usb":
@@ -114,7 +136,7 @@ def plan_production(
     if not stable_ready:
         blockers.append("Persistent host volume mapping is missing, duplicate or ambiguous; do not guess.")
     capacities = [
-        min(device.capacity_bytes or 0, member.volume.capacity_bytes or 0)
+        usable_host_capacity(device)
         for (_slot, _pair, device), member in zip(sorted(selected), members)
         if member.volume
     ]
@@ -139,6 +161,8 @@ def plan_production(
     add("Storage Spaces eligibility", simultaneous_ready, "All four verified VHDXs must report CanPool=True together.")
     add("Host filesystem", filesystem_ready,
         "NTFS required for this Windows-only plan. FAT32 cannot host the planned production-size VHDX; migration required.")
+    add("Host capacity / free-space evidence", len(members) == 4 and not capacity_problems,
+        "; ".join(capacity_problems) or "Current volume fits the associated backing disk; 0 <= free <= volume capacity. Shared with Host Preparation; production growth reserve is checked separately.")
     add("Production VHDX sizing", sizing_ready,
         f"Smallest usable host: {gib(smallest)}; reserved host slack max(2 GiB, 8%) = {gib(reserve)} per host; "
         f"VHDX / filesystem overhead allowance: {gib(VHDX_OVERHEAD)}; "
@@ -183,7 +207,7 @@ def deployment_preview(
     needs_migration = any(not member.filesystem_ready for member in members)
     lines = [
         *(["PREVIEW ONLY — BLOCKED — DO NOT EXECUTE"] if state == "BLOCKED" else []),
-        "PREVIEW ONLY — NOT EXECUTED", f"Production deployment: {state}",
+        "PREVIEW ONLY — NOT EXECUTED", f"Production prerequisites: {state}", "Production deployment: PREVIEW ONLY",
         "This is a contingent procedure, NOT an executable script. No production files or pools created.",
         f"Saved plan timestamp: {saved_plan.saved_at if saved_plan else 'NONE'}",
         f"Saved logical slots: {saved_plan.slots if saved_plan else 'NONE'}; fixed RAID10 pairs are not enforced by Storage Spaces.",

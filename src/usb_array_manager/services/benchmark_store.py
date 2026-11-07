@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 
 from usb_array_manager.models.benchmark_result import BenchmarkResult
-
+from usb_array_manager.services.state_file import StateFile, StateSnapshot
 
 SCHEMA_VERSION = 1
 
@@ -24,10 +23,8 @@ class BenchmarkStore:
         self.path = path or default_benchmark_results_path()
 
     def load_all(self) -> dict[int, BenchmarkResult]:
-        if not self.path.exists():
-            return {}
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = StateFile(self.path).read({"schema_version": SCHEMA_VERSION, "results": {}})
             if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
                 raise ValueError("unsupported schema")
             raw_results = data.get("results")
@@ -40,7 +37,7 @@ class BenchmarkStore:
                 result = BenchmarkResult.from_dict(raw_result)
                 if result.measurement_method_version == 2:
                     results[int(slot)] = result
-            return results
+            return data.project(results)
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
             raise BenchmarkStoreError(
                 f"Could not read benchmark results: {self.path}"
@@ -61,22 +58,22 @@ class BenchmarkStore:
             self._save_all(results)
 
     def _save_all(self, results: dict[int, BenchmarkResult]) -> None:
+        if not isinstance(results, StateSnapshot):
+            raise BenchmarkStoreError("Missing benchmark state revision; reload before saving.")
         data: dict[str, Any] = {
+            **results._root,
             "schema_version": SCHEMA_VERSION,
             "results": {
-                str(slot): results[slot].to_dict() for slot in sorted(results)
+                str(slot): {
+                    **(results._root["results"][str(slot)]
+                       if isinstance(results._root.get("results", {}).get(str(slot)), dict) else {}),
+                    **results[slot].to_dict(),
+                } for slot in sorted(results)
             },
         }
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary_path = self.path.with_suffix(".tmp")
-            with temporary_path.open("w", encoding="utf-8", newline="\n") as file:
-                json.dump(data, file, indent=2, ensure_ascii=False)
-                file.write("\n")
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary_path, self.path)
+            StateFile(self.path).commit(results, data)
         except OSError as error:
             raise BenchmarkStoreError(
-                f"Could not save benchmark results: {self.path}"
+                f"Could not save benchmark results: {self.path}: {error}"
             ) from error

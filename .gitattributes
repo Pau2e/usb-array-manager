@@ -1,0 +1,6 @@
+# Tests verify the exact bytes of these storage modules on Windows.
+/src/usb_array_manager/services/host_preparation.py text eol=lf
+/src/usb_array_manager/services/raid_backend.py text eol=lf
+/src/usb_array_manager/services/temporary_file_owner.py text eol=lf
+/src/usb_array_manager/services/vhdx_probe.py text eol=lf
+/src/usb_array_manager/services/vhdx_together.py text eol=lf

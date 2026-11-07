@@ -7,6 +7,8 @@ import subprocess
 from collections.abc import Mapping
 from typing import Any
 
+from usb_array_manager.services.application_logging import logged_operation, run_logged
+
 from usb_array_manager.models.storage_device import HostVolume, StorageDevice
 
 
@@ -128,9 +130,10 @@ $devices = @(
             $containerId = $null
             $locationPaths = @()
             $physicalDisk = Find-PhysicalDisk $disk $physicalDisks
-            $storageDisk = @(
+            $storageDiskMatches = @(
                 $storageDisks | Where-Object { [string]$_.Number -eq [string]$disk.Index }
-            ) | Select-Object -First 1
+            )
+            $storageDisk = $storageDiskMatches | Select-Object -First 1
 
             if ($canReadPnpProperties) {
                 try {
@@ -203,6 +206,9 @@ $devices = @(
                     selected_raw = if ($physicalDisk) { $physicalDisk.HealthStatus } else { $disk.Status }
                     win32_status = $disk.Status
                     get_disk = (Get-HealthView $storageDisk)
+                    get_disk_size = $storageDisk.Size
+                    get_disk_number = $storageDisk.Number
+                    get_disk_match_count = $storageDiskMatches.Count
                     get_disk_error = $diskQueryError
                     get_physical_disk_error = $physicalQueryError
                     physical_selection = 'number+exact-size, then serial+exact-size; no relaxed matching'
@@ -322,6 +328,7 @@ _HEALTH_STATUSES = {
 }
 
 
+@logged_operation
 def detect_usb_storage_devices(timeout_seconds: int = 20) -> list[StorageDevice]:
     """Return the USB storage disks currently reported by Windows."""
     encoded_script = base64.b64encode(
@@ -329,7 +336,7 @@ def detect_usb_storage_devices(timeout_seconds: int = 20) -> list[StorageDevice]
     ).decode("ascii")
 
     try:
-        result = subprocess.run(
+        result = run_logged(
             [
                 "powershell.exe",
                 "-NoLogo",

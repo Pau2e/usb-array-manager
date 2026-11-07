@@ -33,10 +33,17 @@ class MainWindowSlotTests(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as directory:
-            with patch(
-                "usb_array_manager.ui.main_window.QTimer.singleShot"
+            # Configure stores before construction: the cleanup gate captures
+            # its state path then, so later replacement would read user state.
+            with (
+                patch("usb_array_manager.ui.main_window.QTimer.singleShot"),
+                patch("usb_array_manager.ui.main_window.SlotStore", return_value=SlotStore(Path(directory) / "slots.json")),
+                patch("usb_array_manager.ui.main_window.BenchmarkStore", return_value=BenchmarkStore(Path(directory) / "benchmark_results.json")),
+                patch("usb_array_manager.ui.main_window.Raid10PlanStore", return_value=Raid10PlanStore(Path(directory) / "raid10_plan.json")),
             ):
                 window = MainWindow()
+            # Keep these metadata-only tests from polling real devices later.
+            window._reconciliation_timer.stop()
             window._slot_store = SlotStore(Path(directory) / "slots.json")
             window._benchmark_store = BenchmarkStore(
                 Path(directory) / "benchmark_results.json"
@@ -81,8 +88,14 @@ class MainWindowSlotTests(unittest.TestCase):
         ]
 
         with tempfile.TemporaryDirectory() as directory:
-            with patch("usb_array_manager.ui.main_window.QTimer.singleShot"):
+            with (
+                patch("usb_array_manager.ui.main_window.QTimer.singleShot"),
+                patch("usb_array_manager.ui.main_window.SlotStore", return_value=SlotStore(Path(directory) / "slots.json")),
+                patch("usb_array_manager.ui.main_window.BenchmarkStore", return_value=BenchmarkStore(Path(directory) / "benchmark_results.json")),
+                patch("usb_array_manager.ui.main_window.Raid10PlanStore", return_value=Raid10PlanStore(Path(directory) / "raid10_plan.json")),
+            ):
                 window = MainWindow()
+            window._reconciliation_timer.stop()
             window._slot_store = SlotStore(Path(directory) / "slots.json")
             window._benchmark_store = BenchmarkStore(
                 Path(directory) / "benchmark_results.json"

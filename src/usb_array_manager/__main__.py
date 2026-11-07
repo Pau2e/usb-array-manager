@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from usb_array_manager.services.application_logging import start_logging, log_exception
 
 from usb_array_manager.services.windows_cim import (
     DeviceDetectionError,
@@ -32,6 +33,17 @@ def display_optional_bool(value: bool | None) -> str:
 
 
 def main() -> int:
+    session = start_logging()
+    try:
+        return _detect()
+    except BaseException as error:
+        log_exception("Detection CLI", "Unhandled failure", error)
+        raise
+    finally:
+        session.close()
+
+
+def _detect() -> int:
     try:
         devices = detect_usb_storage_devices()
     except DeviceDetectionError as error:

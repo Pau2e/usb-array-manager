@@ -13,9 +13,12 @@ import threading
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+from usb_array_manager.services.application_logging import logged_operation, run_logged, log_event
 
 from usb_array_manager.models.raid_backend import (
     NEEDS_ADMINISTRATOR,
@@ -31,6 +34,10 @@ from usb_array_manager.models.vhdx_probe import (
     VhdxProbeResult,
 )
 from usb_array_manager.services.benchmark import BenchmarkSettings, run_benchmark
+from usb_array_manager.services.host_write_target import HostWriteTarget
+from usb_array_manager.services.probe_attachment import ProbeAttachment
+from usb_array_manager.services.temporary_file_owner import OwnedTemporaryFile
+from usb_array_manager.services.vhdx_write_target import IDENTITY_FIELDS, guarded_script
 
 MEBIBYTE = 1024 * 1024
 # A conservative test floor, not a claim that every Windows version accepts VHDX.
@@ -59,11 +66,13 @@ class VhdxProbeError(RuntimeError):
         details: str = "",
         unavailable: bool = False,
         needs_administrator: bool = False,
+        operation_not_started: bool = False,
     ) -> None:
         super().__init__(message)
         self.details = details
         self.unavailable = unavailable
         self.needs_administrator = needs_administrator
+        self.operation_not_started = operation_not_started
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,22 +118,31 @@ class DiskPartVhdxRunner:
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self._attached_disk_numbers: dict[str, int] = {}
+        self._write_targets: dict[str, dict] = {}
         self._diagnostic_callback = diagnostic_callback
         self._diagnostics: list[str] = []
         self._storage_provider_available: bool | None = None
         self.storage_inspection_warning = ""
+        self.before_host_write: Callable[[Path], None] | None = None
 
     @property
     def diagnostic_details(self) -> str:
         return "\n\n".join(self._diagnostics)
 
     def _record_diagnostic(self, message: str) -> None:
+        log_event("VHDX diagnostic", message)
         self._diagnostics.append(message)
         if self._diagnostic_callback is not None:
             self._diagnostic_callback(message)
 
-    def create(self, path: Path, size_bytes: int) -> None:
+    @logged_operation
+    def create(
+        self, path: Path, size_bytes: int, *,
+        created_file_callback: Callable[[Path], None] | None = None,
+    ) -> None:
         size_mebibytes = max(1, (size_bytes + MEBIBYTE - 1) // MEBIBYTE)
+        if self.before_host_write is not None:
+            self.before_host_write(path)
         output = self._run_diskpart(
             (
                 f"create vdisk file={_diskpart_quote(str(path))} "
@@ -136,17 +154,30 @@ class DiskPartVhdxRunner:
                 "DiskPart did not create the temporary VHDX.",
                 details=output,
             )
+        if created_file_callback is not None:
+            created_file_callback(path)
 
+    @logged_operation
     def create_and_attach(
         self,
         path: Path,
         size_bytes: int,
         *,
         prepare_filesystem: bool,
+        created_file_callback: Callable[[Path], None] | None = None,
     ) -> VhdxDiskInfo:
         """Create and attach with one explicit DiskPart script."""
+        if prepare_filesystem:
+            raise VhdxProbeError(
+                "Performance preparation requires a confirmed attachment receipt; "
+                "attach without filesystem preparation first.", operation_not_started=True,
+            )
         before = self._enumerate_disks()
         size_mebibytes = max(1, (size_bytes + MEBIBYTE - 1) // MEBIBYTE)
+        # Enumeration can be slow; its old host observation cannot authorize
+        # the later create/attach dispatch.
+        if self.before_host_write is not None:
+            self.before_host_write(path)
         output = self._run_diskpart(
             (
                 f"create vdisk file={_diskpart_quote(str(path))} "
@@ -160,6 +191,10 @@ class DiskPartVhdxRunner:
                 "DiskPart did not create the temporary VHDX.",
                 details=self.diagnostic_details or output,
             )
+        if created_file_callback is not None:
+            # Capture before inventory, provider queries or filesystem setup can
+            # delay cleanup. An unsuccessful create is never adopted by exists().
+            created_file_callback(path)
         return self._identify_attached_disk(
             path,
             before,
@@ -167,8 +202,16 @@ class DiskPartVhdxRunner:
             prepare_filesystem=prepare_filesystem,
         )
 
+    @logged_operation
     def attach(self, path: Path, *, prepare_filesystem: bool) -> VhdxDiskInfo:
+        if prepare_filesystem:
+            raise VhdxProbeError(
+                "Performance preparation requires a confirmed attachment receipt; "
+                "attach without filesystem preparation first.", operation_not_started=True,
+            )
         before = self._enumerate_disks()
+        if self.before_host_write is not None:
+            self.before_host_write(path)
         output = self._run_diskpart(
             (
                 f"select vdisk file={_diskpart_quote(str(path))}",
@@ -217,15 +260,25 @@ class DiskPartVhdxRunner:
             disk, can_pool=None, cannot_pool_reasons=(),
             other_cannot_pool_reason_description="",
         ))
-        if prepare_filesystem:
-            if disk.can_pool is not True:
-                raise VhdxProbeError(
-                    "VHDX performance testing requires a successful capability "
-                    "probe with CanPool=True."
-                )
-            volume_root = self._prepare_filesystem(disk)
-            disk = replace(disk, volume_root=volume_root)
         return disk
+
+    @logged_operation
+    def prepare_performance_filesystem(self, path: Path, disk: VhdxDiskInfo, attachment) -> VhdxDiskInfo:
+        """Prepare only after independent owned-attachment cleanup proof exists."""
+        if (
+            attachment is None
+            or attachment.owner.path != path
+            or attachment.receipt.get("attachment_verified") is not True
+        ):
+            raise VhdxProbeError("Missing confirmed attachment receipt; refusing performance writes.")
+        if disk.can_pool is not True:
+            raise VhdxProbeError(
+                "VHDX performance testing requires a successful capability probe with CanPool=True."
+            )
+        with attachment.owner.guard():
+            attachment.revalidate()
+            self._capture_write_target(path, disk, ownership=attachment.receipt)
+            return replace(disk, volume_root=self._prepare_filesystem(path))
 
     def _inspect_attached_storage_disk(self, disk: VhdxDiskInfo) -> VhdxDiskInfo:
         diagnostics = [
@@ -342,6 +395,7 @@ $disk = Get-Disk -Number {disk.disk_number} -ErrorAction Stop
         )
         return result
 
+    @logged_operation
     def detach(self, path: Path) -> None:
         output = self._run_diskpart(
             (
@@ -356,12 +410,19 @@ $disk = Get-Disk -Number {disk.disk_number} -ErrorAction Stop
                 details=output,
             )
 
+    @logged_operation
+    def capture_probe_attachment(self, path: Path, owner: OwnedTemporaryFile):
+        if owner.path != path:
+            raise VhdxProbeError("Probe file ownership path conflicts with attachment request.")
+        return ProbeAttachment(owner, self._query_write_target)
+
     def _run_diskpart(self, commands: tuple[str, ...]) -> str:
         executable = shutil.which("diskpart.exe") or shutil.which("diskpart")
         if executable is None:
             raise VhdxProbeError(
                 "DiskPart is unavailable on this Windows installation.",
                 unavailable=True,
+                operation_not_started=True,
             )
         script = _render_diskpart_script(commands)
         self._record_diagnostic(f"DiskPart script to execute:\n{script.rstrip()}")
@@ -370,7 +431,7 @@ $disk = Get-Disk -Number {disk.disk_number} -ErrorAction Stop
         try:
             os.close(descriptor)
             script_path.write_bytes(script.encode("utf-8"))
-            result = subprocess.run(
+            result = run_logged(
                 [executable, "/s", str(script_path)],
                 capture_output=True,
                 check=False,
@@ -510,33 +571,150 @@ $disks = try {
                 needs_administrator=error.needs_administrator,
             ) from error
 
-    def _prepare_filesystem(self, disk: VhdxDiskInfo) -> str:
-        if not disk.identity or disk.identity == "Unknown":
-            raise VhdxProbeError(
-                "The temporary VHDX identity could not be verified before initialization."
-            )
-        script = f"""
-$disk = Get-Disk -Number {disk.disk_number} -ErrorAction Stop
-if ([string]$disk.BusType -ne 'File Backed Virtual') {{
-    throw 'Refusing to initialize a disk that is not File Backed Virtual.'
-}}
-if ([string]$disk.UniqueId -ne {_ps_quote(disk.identity)}) {{
-    throw 'The verified temporary VHDX identity changed before initialization.'
-}}
-$partition = Initialize-Disk -Number $disk.Number -PartitionStyle GPT -PassThru -ErrorAction Stop |
-    New-Partition -UseMaximumSize -ErrorAction Stop
-# Do not expose a RAW volume to Explorer: assign its test letter only after format succeeds.
-$partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'UAM_VHDX_TEST' -Confirm:$false -ErrorAction Stop | Out-Null
-$partition | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction Stop | Out-Null
-$partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.PartitionNumber -ErrorAction Stop
-([string]$partition.DriveLetter) + ':\'
+    def _query_write_target(self, path: Path, expected: dict, operation: str) -> dict:
+        output = self._run_powershell(guarded_script(str(path), expected, operation))
+        try:
+            evidence = json.loads(output)
+            if not isinstance(evidence, dict) or any(
+                evidence.get(key) in (None, "", "Unknown") for key in IDENTITY_FIELDS
+            ):
+                raise ValueError("Incomplete exact VHDX identity evidence")
+        except (ValueError, TypeError) as error:
+            raise VhdxProbeError("Exact VHDX write target could not be proven.") from error
+        return evidence
+
+    def _capture_write_target(self, path: Path, disk: VhdxDiskInfo, *, ownership: dict | None = None) -> None:
+        # Require the strongest provider identity from the capability check.
+        # No fallback to the inventory number, model, size, or drive letter.
+        if not disk.storage_unique_id or disk.storage_unique_id.casefold() in (
+            "unknown", "none", "null",
+        ):
+            raise VhdxProbeError("Missing Storage UniqueId for exact VHDX write target.")
+        if not disk.identity or _identity_token(disk.identity) != _identity_token(disk.storage_unique_id):
+            raise VhdxProbeError("Conflicting capability and inventory VHDX identities; refusing to write.")
+        expected = dict(ownership or {})
+        if ownership is not None:
+            if ownership.get("attachment_verified") is not True:
+                raise VhdxProbeError("The attachment was not confirmed; refusing to write.")
+            missing = [key for key in IDENTITY_FIELDS if ownership.get(key) in (None, "", "Unknown")]
+            if missing:
+                raise VhdxProbeError("Missing confirmed attachment fields: " + ", ".join(missing))
+            if _identity_token(ownership["disk_unique_id"]) != _identity_token(disk.storage_unique_id):
+                raise VhdxProbeError(
+                    "Confirmed attachment Storage UniqueId differs from the capability probe; refusing to write.",
+                    details=f"Attachment: {ownership['disk_unique_id']!r}; capability: {disk.storage_unique_id!r}",
+                )
+        expected["disk_unique_id"] = disk.storage_unique_id
+        if disk.size_is_exact and disk.size_bytes is not None:
+            if ownership is not None and ownership["logical_bytes"] != disk.size_bytes:
+                raise VhdxProbeError("Confirmed attachment size conflicts with capability evidence; refusing to write.")
+            expected["logical_bytes"] = disk.size_bytes
+        evidence = self._query_write_target(
+            path, expected, "(Assert-VhdxTarget -RequireRaw -Stage 'performance-capture').Evidence | ConvertTo-Json -Compress",
+        )
+        self._write_targets[str(path).casefold()] = evidence
+
+    def _expected_write_target(self, path: Path) -> dict:
+        expected = self._write_targets.get(str(path).casefold())
+        if expected is None or any(
+            expected.get(key) in (None, "", "Unknown") for key in IDENTITY_FIELDS
+        ):
+            raise VhdxProbeError("Missing exact VHDX write target proof; refusing to write.")
+        return expected
+
+    def _prepare_filesystem(self, path: Path) -> str:
+        # Re-resolve inside the dispatch process before EACH mutation, after
+        # any UI confirmation. Never dispatch a write by a cached disk number.
+        operation = r"""
+$phase='initialize'
+try {
+$target=Assert-VhdxTarget -RequireRaw -Stage 'before-initialize'
+$target.Disk | Initialize-Disk -PartitionStyle GPT -ErrorAction Stop | Out-Null
+$phase='inspect initialized GPT'
+# Initialize-Disk can add an MSR. Wait only for a consistent read of the
+# original VHDX; never retry a mutation, accept a data partition or format the MSR.
+$ready=$false
+$emptyReads=0
+for($attempt=0; $attempt -lt 3; $attempt++){
+    $target=Assert-VhdxTarget -Stage 'after-initialize-before-partition'
+    $disk=$target.Disk
+    $style=[string]$disk.PartitionStyle
+    $count=$disk.NumberOfPartitions
+    if($null -eq $count -or $count -notin @(0,1) -or $style -notin @('GPT','RAW')){
+        throw "Unexpected initialized layout: style=$style, reported partitions=$count"
+    }
+    # The all-partition query can return an empty selection without raising
+    # the Storage provider's "no matching partition" error.
+    $parts=@(Get-Partition -ErrorAction Stop | Where-Object { $_.DiskNumber -eq $disk.Number })
+    if($parts.Count -gt 1){throw "Unexpected initialized VHDX partition count: $($parts.Count)"}
+    if($parts.Count -eq 1){
+        $p=$parts[0]
+        $id=[guid]::Empty
+        if((IdentityKey $p.GptType) -ne 'E3C9E316-0B5C-4DB8-817D-F92DF00215AE' -or
+           -not [guid]::TryParse([string]$p.Guid,[ref]$id) -or $id -eq [guid]::Empty -or
+           $p.PartitionNumber -ne 1 -or $p.IsBoot -ne $false -or $p.IsSystem -ne $false -or
+           $p.Offset -le 0 -or $p.Offset -gt 1MB -or $p.Size -le 0 -or $p.Size -gt 32MB -or
+           ([string]$p.DriveLetter).Trim([char]0) -or @($p.AccessPaths | Where-Object { $_ }).Count -gt 0){
+            throw "Unexpected VHDX partition before data creation: type=$($p.GptType), number=$($p.PartitionNumber), offset=$($p.Offset), bytes=$($p.Size)"
+        }
+    }
+    if($style -eq 'GPT' -and $count -eq 0 -and $parts.Count -eq 0){$emptyReads++}else{$emptyReads=0}
+    if($style -eq 'GPT' -and $count -eq $parts.Count -and ($count -eq 1 -or $emptyReads -ge 2)){
+        $ready=$true; break
+    }
+    if($attempt -lt 2){Start-Sleep -Milliseconds 250}
+}
+if(-not $ready){throw "GPT layout did not settle: style=$style, reported=$count, observed=$($parts.Count)"}
+$phase='create data partition'
+$new=@($target.Disk | New-Partition -UseMaximumSize -ErrorAction Stop)
+$id=[guid]::Empty
+if($new.Count -ne 1 -or $new[0].DiskNumber -ne $target.Disk.Number -or
+   (IdentityKey $new[0].GptType) -ne 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7' -or
+   -not [guid]::TryParse([string]$new[0].Guid,[ref]$id) -or $id -eq [guid]::Empty -or
+   $new[0].IsBoot -ne $false -or $new[0].IsSystem -ne $false){
+    throw 'New-Partition did not return one identifiable Basic Data partition on the verified VHDX'
+}
+$request.expected.partition_guid=RequireIdentity $new[0].Guid
+$phase='format verified data partition'
+$target=Assert-VhdxTarget -Stage 'after-partition-before-format'
+$target.Partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'UAM_VHDX_TEST' -Confirm:$false -ErrorAction Stop | Out-Null
+$phase='resolve formatted NTFS volume'
+$target=Assert-VhdxTarget -RequireVolume -Stage 'after-format'
+$request.expected.volume_path=$target.Evidence.volume_path
+(Assert-VhdxTarget -RequireVolume -Stage 'verify-benchmark-volume').Evidence | ConvertTo-Json -Compress
+} catch {throw "VHDX preparation ($phase): $($_.Exception.Message)"}
 """
-        volume_root = self._run_powershell(script).strip()
-        if not volume_root:
-            raise VhdxProbeError(
-                "The temporary VHDX filesystem did not receive a drive letter."
-            )
-        return volume_root
+        try:
+            evidence = self._query_write_target(path, self._expected_write_target(path), operation)
+        except VhdxProbeError as error:
+            reason = next((line.strip() for line in error.details.splitlines()
+                           if line.startswith("VHDX preparation (")), "")
+            if reason and str(error) == "Windows storage inspection failed.":
+                raise VhdxProbeError(reason[:350], details=error.details) from error
+            raise
+        if not evidence.get("volume_path") or not evidence.get("partition_guid"):
+            raise VhdxProbeError("The exact temporary VHDX filesystem could not be proven.")
+        self._write_targets[str(path).casefold()] = evidence
+        return evidence["volume_path"]
+
+    def revalidate_benchmark_target(self, path: Path) -> None:
+        expected = self._expected_write_target(path)
+        if not expected.get("volume_path") or not expected.get("partition_guid"):
+            raise VhdxProbeError("Missing exact VHDX benchmark volume identity.")
+        self._query_write_target(
+            path, expected, "(Assert-VhdxTarget -RequireVolume -Stage 'benchmark-revalidation').Evidence | ConvertTo-Json -Compress",
+        )
+
+    @contextmanager
+    def benchmark_target(self, path: Path, root: Path):
+        expected = self._expected_write_target(path)
+        if str(root).casefold() != str(expected.get("volume_path", "")).casefold():
+            raise VhdxProbeError("Benchmark root differs from the exact VHDX volume.")
+        # Keep a read-only, non-delete-sharing handle for the entire virtual
+        # benchmark, including each pre-open check. Cleanup remains unchanged.
+        with path.open("rb"):
+            self.revalidate_benchmark_target(path)
+            yield lambda: self.revalidate_benchmark_target(path)
 
     def _run_powershell(self, script: str) -> str:
         script = (
@@ -555,8 +733,19 @@ $partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.
             "}"
         )
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        process_input = {}
+        if len(encoded) > 30000:
+            # Full native/file/provider evidence can exceed CreateProcess's
+            # command-line limit. Keep the same wrapper/error handling, passing
+            # its text on stdin instead of truncating or dropping identity data.
+            bootstrap = (
+                "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); "
+                "& ([scriptblock]::Create([Console]::In.ReadToEnd()))"
+            )
+            encoded = base64.b64encode(bootstrap.encode("utf-16-le")).decode("ascii")
+            process_input["input"] = script.encode("utf-8")
         try:
-            result = subprocess.run(
+            result = run_logged(
                 [
                     "powershell.exe",
                     "-NoLogo",
@@ -568,6 +757,7 @@ $partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.
                 capture_output=True,
                 check=False,
                 timeout=self.timeout_seconds,
+                **process_input,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             if _requires_elevation(error):
@@ -596,6 +786,7 @@ $partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.
         return stdout
 
 
+@logged_operation
 def probe_vhdx_backend(
     device: StorageDevice,
     *,
@@ -652,7 +843,19 @@ def probe_vhdx_backend(
             status=UNKNOWN,
             details="Windows elevation preflight was unavailable or failed.",
         )
-    drive_root = root or Path(f"{device.drive_letters[0]}\\")
+    # The supplied device is the immutable pre-confirmation authorization.
+    # An injected root may only select the same proven volume (tests inject the
+    # read-only proof adapter as well as their filesystem/runner adapters).
+    try:
+        host_target = HostWriteTarget(device)
+        host_target.revalidate()
+        if root is not None and root != host_target.root:
+            raise VhdxProbeError("Requested root differs from the authorized USB volume.")
+        drive_root = host_target.root
+        if isinstance(active_runner, DiskPartVhdxRunner):
+            active_runner.before_host_write = lambda _path: host_target.revalidate()
+    except Exception as error:
+        return _failure(slot, source_identity, "", filesystem, str(error), "Not started", "Not needed")
     if not drive_root.exists() or not drive_root.is_dir():
         return _failure(slot, source_identity, "", filesystem, f"Mounted drive is unavailable: {drive_root}", "Not started", "Not needed")
     required = active_settings.vhdx_size_bytes + active_settings.free_space_reserve_bytes
@@ -683,12 +886,38 @@ def probe_vhdx_backend(
     disk_info: VhdxDiskInfo | None = None
     comparison: VhdxBenchmarkComparison | None = None
     owns_path = False
+    created_file: OwnedTemporaryFile | None = None
+    attachment = None
+    creation_completed = False
+    deletion_proven = False
     creation_attempted = False
     operation_error: str | None = None
     operation_details = ""
     failure_status = PROBE_FAILED
     detach_error: str | None = None
     delete_error: str | None = None
+
+    def remember_created_file(created_path: Path) -> None:
+        nonlocal created_file, creation_completed, owns_path, attachment
+        if created_path != path or creation_completed:
+            raise VhdxProbeError(
+                "Conflicting creation receipt; original cleanup identity was not replaced.",
+                details=f"Expected one receipt for {path}; received {created_path}.",
+            )
+        creation_completed = True
+        try:
+            created_file = OwnedTemporaryFile(created_path)
+        except Exception as error:
+            raise VhdxProbeError(
+                "Creation-time file identity is UNPROVEN; automatic deletion is forbidden.",
+                details=str(error),
+            ) from error
+        owns_path = True
+        capture = getattr(active_runner, "capture_probe_attachment", None)
+        if not callable(capture):
+            raise VhdxProbeError("Runner cannot retain exact probe attachment ownership.")
+        attachment = capture(path, created_file)
+
     try:
         folder_preexisted = folder.exists()
         if folder_preexisted and (
@@ -698,6 +927,7 @@ def probe_vhdx_backend(
             raise VhdxProbeError(
                 f"Refusing redirected VHDX test folder: {folder}"
             )
+        host_target.revalidate()
         folder.mkdir(exist_ok=True)
         created_folder = not folder_preexisted
         if path.exists():
@@ -705,47 +935,62 @@ def probe_vhdx_backend(
         creation_attempted = True
         if cancel_event is not None and cancel_event.is_set():
             raise VhdxProbeError("VHDX probe cancelled before create/attach.")
+        host_target.revalidate()
         combined_create_attach = getattr(active_runner, "create_and_attach", None)
         if callable(combined_create_attach):
-            try:
-                disk_info = combined_create_attach(
-                    path,
-                    active_settings.vhdx_size_bytes,
-                    prepare_filesystem=performance,
-                )
-            finally:
-                # The unique target was proven absent immediately before execution.
-                # If DiskPart created it before a later command failed, it belongs to
-                # this probe and must enter the same detach/delete cleanup path.
-                owns_path = path.exists()
-                attach_attempted = owns_path
+            # This records a potentially mutating attempt, never permission to
+            # detach. A failed combined script can leave an unknown attachment.
+            attach_attempted = True
+            attach_status = "Attachment attempted; identity not yet confirmed"
+            disk_info = combined_create_attach(
+                path,
+                active_settings.vhdx_size_bytes,
+                prepare_filesystem=False,
+                created_file_callback=remember_created_file,
+            )
         else:
-            active_runner.create(path, active_settings.vhdx_size_bytes)
+            active_runner.create(
+                path, active_settings.vhdx_size_bytes,
+                created_file_callback=remember_created_file,
+            )
             if not path.exists():
                 raise VhdxProbeError(
                     "VHDX creation command completed but the file was not found."
                 )
-            owns_path = True
+            if created_file is None:
+                raise VhdxProbeError("Creation did not return exact file ownership evidence.")
             attach_attempted = True
-            disk_info = active_runner.attach(path, prepare_filesystem=performance)
+            attach_status = "Attachment attempted; identity not yet confirmed"
+            disk_info = active_runner.attach(path, prepare_filesystem=False)
+        if created_file is None or attachment is None:
+            raise VhdxProbeError("Missing original file/attachment ownership receipt.")
+        attachment.confirm(disk_info)
         attach_status = f"Attached as Disk {disk_info.disk_number}"
         if disk_info.bus_type.casefold() != "file backed virtual":
             raise VhdxProbeError(
                 f"Attached disk reported unexpected BusType {disk_info.bus_type!r}."
             )
         if performance:
+            prepare = getattr(active_runner, "prepare_performance_filesystem", None)
+            if not callable(prepare):
+                raise VhdxProbeError("Runner cannot prepare performance tests after attachment confirmation.")
+            disk_info = prepare(path, disk_info, attachment)
             if not disk_info.volume_root:
-                raise VhdxProbeError("The temporary VHDX filesystem did not receive a drive letter.")
+                raise VhdxProbeError("The temporary VHDX filesystem did not return a verified volume GUID path.")
             comparison = _benchmark_comparison(
                 device,
                 drive_root,
                 Path(disk_info.volume_root),
                 active_settings.benchmark_settings,
                 cancel_event,
+                lambda: active_runner.benchmark_target(path, Path(disk_info.volume_root)),
+                host_target.revalidate,
             )
     except VhdxProbeError as error:
         operation_error = str(error)
         operation_details = error.details
+        if error.operation_not_started and created_file is None:
+            attach_attempted = False
         failure_status = (
             NEEDS_ADMINISTRATOR
             if error.needs_administrator
@@ -758,10 +1003,12 @@ def probe_vhdx_backend(
     finally:
         if attach_attempted:
             try:
-                active_runner.detach(path)
+                if created_file is None or attachment is None:
+                    raise VhdxProbeError("No original file/attachment receipt; detach is forbidden.")
+                attachment.detach()
                 attach_status += "; detached"
             except Exception as error:
-                detach_error = "The temporary VHDX could not be detached."
+                detach_error = f"UNPROVEN / INCOMPLETE: {error}"
                 operation_details = "\n".join(
                     item
                     for item in (
@@ -771,13 +1018,39 @@ def probe_vhdx_backend(
                     if item
                 )
                 failure_status = PROBE_FAILED
-        if owns_path and detach_error is None and path.exists():
+        if attachment is not None:
             try:
-                path.unlink()
-            except OSError as error:
-                delete_error = str(error)
+                attachment.close()
+            except Exception as error:
+                detach_error = f"UNPROVEN / INCOMPLETE: {error}"
+                failure_status = PROBE_FAILED
+        if detach_error:
+            operation_details += (
+                f"\nCleanup expected file identity: {created_file.identity if created_file else None!r}"
+                f"\nCleanup attachment receipt: {attachment.receipt if attachment else None!r}"
+            )
+        if created_file is not None and detach_error is None:
+            try:
+                created_file.delete()
+                deletion_proven = True
+            except Exception as error:
+                delete_error = f"UNPROVEN / INCOMPLETE: {error}"
+                operation_details += f"\nCleanup expected identity: {created_file.identity!r}\n{delete_error}"
+                failure_status = PROBE_FAILED
+        elif created_file is None and (
+            creation_completed or (creation_attempted and os.path.lexists(path))
+        ):
+            delete_error = "UNPROVEN / INCOMPLETE: no creation-time file identity; path was not deleted."
+            operation_details += f"\nCleanup unproven at {path}; no creation receipt. File may remain or have moved."
+            failure_status = PROBE_FAILED
+        if created_file is not None:
+            try:
+                created_file.close()
+            except Exception as error:
+                delete_error = f"UNPROVEN / INCOMPLETE: {error}"
+                failure_status = PROBE_FAILED
         try:
-            if created_folder and folder.exists() and not any(folder.iterdir()):
+            if delete_error is None and created_folder and folder.exists() and not any(folder.iterdir()):
                 folder.rmdir()
         except OSError:
             pass
@@ -789,8 +1062,8 @@ def probe_vhdx_backend(
         if item and item not in (operation_details, runner_details)[:index]
     )
 
-    ambiguous_creation_residue = creation_attempted and not owns_path and path.exists()
-    leftover = str(path) if (owns_path and path.exists()) or ambiguous_creation_residue else None
+    ambiguous_creation_residue = creation_attempted and not owns_path and os.path.lexists(path)
+    leftover = str(path) if detach_error or delete_error or (owns_path and (not deletion_proven or os.path.lexists(path))) or ambiguous_creation_residue else None
     if detach_error:
         cleanup_status = f"FAILED to detach: {detach_error}"
     elif delete_error or leftover:
@@ -800,9 +1073,20 @@ def probe_vhdx_backend(
     else:
         cleanup_status = "No temporary file created"
     blockers = [item for item in (operation_error, detach_error, delete_error) if item]
+    # Report the existing immutable receipt for durable recovery authorization.
+    # This does not change ownership capture, validation, or deletion behavior.
+    cleanup_identity = None
+    if created_file is not None:
+        identity = created_file.identity
+        cleanup_identity = {
+            "canonical_path": identity.canonical_path,
+            "volume": identity.volume, "file_id": identity.file_id.hex(),
+            "legacy_volume": identity.legacy_volume,
+            "legacy_index": identity.legacy_index, "created": identity.created,
+        }
     if leftover:
         blockers.append(
-            "Manual cleanup required because the temporary path still exists: "
+            "Cleanup requires review; the original artifact may remain or have moved: "
             f"{leftover}"
         )
     if blockers:
@@ -820,6 +1104,8 @@ def probe_vhdx_backend(
             benchmark=comparison,
             source_identity=source_identity,
             diagnostic_details=operation_details,
+            cleanup_identity=cleanup_identity,
+            cleanup_attachment_identity=attachment.receipt if attachment is not None else None,
         )
     if disk_info is None:
         return _failure(slot, source_identity, str(path), filesystem, "No virtual disk information was returned.", attach_status, cleanup_status)
@@ -848,6 +1134,8 @@ def probe_vhdx_backend(
         benchmark=comparison,
         source_identity=source_identity,
         diagnostic_details=operation_details,
+        cleanup_identity=cleanup_identity,
+        cleanup_attachment_identity=attachment.receipt if attachment is not None else None,
     )
 
 
@@ -891,22 +1179,33 @@ def _benchmark_comparison(
     vhdx_root: Path,
     settings: BenchmarkSettings,
     cancel_event: threading.Event | None,
+    target_guard,
+    before_host_write=None,
 ) -> VhdxBenchmarkComparison:
     slot = device.slot or 0
-    direct = run_benchmark(
-        direct_root,
-        slot,
-        str(direct_root),
-        settings=settings,
-        cancel_event=cancel_event,
-    )
-    virtual = run_benchmark(
-        vhdx_root,
-        slot,
-        str(vhdx_root),
-        settings=settings,
-        cancel_event=cancel_event,
-    )
+    with target_guard() as before_write:
+        if not callable(before_write):
+            raise VhdxProbeError("Missing exact VHDX pre-write revalidation.")
+        before_write()
+        direct = run_benchmark(
+            direct_root,
+            slot,
+            str(direct_root),
+            settings=settings,
+            cancel_event=cancel_event,
+            before_write=before_host_write,
+        )
+        # Direct measurements can take minutes; their pre-existing observation
+        # must never authorize the later virtual write.
+        before_write()
+        virtual = run_benchmark(
+            vhdx_root,
+            slot,
+            str(vhdx_root),
+            settings=settings,
+            cancel_event=cancel_event,
+            before_write=before_write,
+        )
     return VhdxBenchmarkComparison(
         direct.sequential_read_mbps,
         direct.sequential_write_mbps,
@@ -1061,7 +1360,16 @@ def _resolve_storage_match(
 
 
 def _identity_token(value: str) -> str:
-    return value.strip().casefold()
+    """Compare Windows Storage IDs across inventory and confirmed VHDX evidence."""
+    text = value.strip().casefold()
+    try:
+        identifier = uuid.UUID(text)
+    except ValueError:
+        return text
+    # Get-Disk can emit 32 hex digits; the PowerShell guard emits a dashed GUID.
+    # Only standard spellings are equivalent. Other provider IDs retain punctuation.
+    dashed = str(identifier)
+    return dashed if text in (identifier.hex, dashed, "{" + dashed + "}") else text
 
 
 def _is_file_backed_virtual(value: str) -> bool:

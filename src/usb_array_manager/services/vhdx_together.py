@@ -9,6 +9,11 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from usb_array_manager.services.application_logging import logged_operation, log_event
+
+from usb_array_manager.services.host_write_target import HostWriteTarget
+from usb_array_manager.services.temporary_file_owner import OwnedTemporaryFile
+from usb_array_manager.services.probe_attachment import ProbeAttachment
 
 from usb_array_manager.models.storage_device import StorageDevice
 from usb_array_manager.models.vhdx_probe import (
@@ -192,8 +197,9 @@ class _OwnedMember:
     path: Path
     parent_created: bool = False
     folder_created: bool = False
-    owned: bool = False
-    file_key: tuple[int, int] | None = None
+    creation_attempted: bool = False
+    owner: OwnedTemporaryFile | None = None
+    attachment: ProbeAttachment | None = None
     attach_attempted: bool = False
     disk: VhdxDiskInfo | None = None
     verified: bool = False
@@ -203,13 +209,35 @@ class _OwnedMember:
     leftover: str | None = None
     may_remain_attached: bool = False
 
+    def remember_created_file(self, path: Path) -> None:
+        if path != self.path or self.owner is not None:
+            raise VhdxProbeError("Missing, conflicting or duplicate creation receipt.")
+        self.owner = OwnedTemporaryFile(path)
 
-def _assert_owned_file(member: _OwnedMember) -> None:
-    info = member.path.lstat()
-    if not member.owned or member.path.is_symlink() or (info.st_dev, info.st_ino) != member.file_key:
-        raise VhdxProbeError("Temporary file identity changed; lifecycle operation refused.")
+    def cleanup_identity(self) -> dict | None:
+        if self.owner is None:
+            return None
+        identity = self.owner.identity
+        return {
+            "canonical_path": identity.canonical_path,
+            "volume": identity.volume, "file_id": identity.file_id.hex(),
+            "legacy_volume": identity.legacy_volume,
+            "legacy_index": identity.legacy_index, "created": identity.created,
+        }
+
+    def result(self) -> VhdxTogetherMember:
+        return VhdxTogetherMember(
+            slot=self.device.slot, vhdx_path=str(self.path), disk=self.disk,
+            identity_verified=self.verified, status=self.status, reason=self.reason,
+            cleanup_status=self.cleanup, leftover_path=self.leftover,
+            may_remain_attached=self.may_remain_attached,
+            cleanup_identity=self.cleanup_identity(),
+            cleanup_attachment_identity=self.attachment.receipt if self.attachment else None,
+            source_identity=_device_identity(self.device) or "",
+        )
 
 
+@logged_operation
 def validate_vhdxs_together(
     devices: Sequence[StorageDevice],
     *,
@@ -220,11 +248,13 @@ def validate_vhdxs_together(
     progress: Callable[[str], None] | None = None,
     diagnostic: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    receipt: Callable[[VhdxTogetherMember], None] | None = None,
 ) -> VhdxTogetherResult:
     """Temporary capability validation only. No filesystem preparation or benchmark."""
     messages: list[str] = []
 
     def log(message: str) -> None:
+        log_event("Four-member validation", message)
         messages.append(message)
         if diagnostic:
             try:
@@ -241,6 +271,7 @@ def validate_vhdxs_together(
                 log(f"Progress delivery failed: {error}")
 
     active = runner or TogetherDiskPartRunner(diagnostic_callback=log)
+    host_targets = {}
     members: list[_OwnedMember] = []
     failure = ""
     stage = "Preflight"
@@ -254,6 +285,9 @@ def validate_vhdxs_together(
         if elevation is not True:
             preflight_status = "NEEDS ADMINISTRATOR" if elevation is False else "UNKNOWN"
             raise VhdxProbeError(ADMINISTRATOR_MESSAGE if elevation is False else "Windows elevation state could not be determined.")
+        capture_attachment = getattr(active, "capture_probe_attachment", None)
+        if not callable(capture_attachment):
+            raise VhdxProbeError("Runner cannot retain exact probe attachment ownership.")
         token = (name_factory or (lambda: uuid.uuid4().hex))()
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", token):
             raise VhdxProbeError("Invalid temporary-test token.")
@@ -271,7 +305,12 @@ def validate_vhdxs_together(
                 raise VhdxProbeError("Physical device identity is missing, ambiguous or duplicated.")
             identities.add(_identity_token(identity))
             physical_paths.add(physical)
-            root = (roots[device.slot] if roots is not None else Path(f"{device.drive_letters[0]}\\")).resolve()
+            target = HostWriteTarget(device)
+            target.revalidate()
+            host_targets[device.slot] = target
+            if roots is not None and roots[device.slot] != target.root:
+                raise VhdxProbeError("Requested root differs from the authorized USB volume.")
+            root = target.root
             if not root.is_dir() or not os.access(root, os.W_OK) or device.is_offline is True:
                 raise VhdxProbeError(f"Mounted writable filesystem is unavailable: {root}")
             if _path_token(str(root)) in root_paths:
@@ -288,6 +327,11 @@ def validate_vhdxs_together(
             if folder.exists():
                 raise VhdxProbeError(f"Refusing a pre-existing test directory/file: {folder}")
             members.append(_OwnedMember(device, root, parent, folder, path))
+        if isinstance(active, DiskPartVhdxRunner):
+            def before_host_write(path):
+                member = next(m for m in members if m.path == path)
+                host_targets[member.device.slot].revalidate()
+            active.before_host_write = before_host_write
         # Inspect before writing any VHDX; all four physical members passed preflight.
         active._enumerate_disks()
         for index, member in enumerate(members, 1):
@@ -299,33 +343,45 @@ def validate_vhdxs_together(
             if member.parent.exists() and (member.parent.is_symlink() or member.parent.is_junction()):
                 raise VhdxProbeError("Test folder became redirected.")
             member.parent_created = not member.parent.exists()
+            host_targets[member.device.slot].revalidate()
             member.parent.mkdir(exist_ok=True)
             member.folder.mkdir(exist_ok=False)
             member.folder_created = True
             if member.path.exists():
                 raise VhdxProbeError("Refusing to overwrite a pre-existing VHDX.")
-            try:
-                active.create(member.path, ELIGIBILITY_PROBE_BYTES)
-            finally:
-                # Only a path inside this invocation's exclusively created directory.
-                member.owned = member.path.is_file() and not member.path.is_symlink()
-                if member.owned:
-                    info = member.path.stat()
-                    member.file_key = (info.st_dev, info.st_ino)
-            if not member.owned:
-                raise VhdxProbeError("No temporary VHDX was created.")
+            host_targets[member.device.slot].revalidate()
+            member.creation_attempted = True
+
+            def remember_created(path, member=member):
+                member.remember_created_file(path)
+                if receipt is not None:
+                    receipt(member.result())
+
+            active.create(
+                member.path, ELIGIBILITY_PROBE_BYTES,
+                created_file_callback=remember_created,
+            )
+            if member.owner is None:
+                raise VhdxProbeError("Creation returned no exact file ownership receipt.")
         for index, member in enumerate(members, 1):
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 raise VhdxProbeError("Cancellation requested before the next stage.")
             stage = f"Slot {member.device.slot} attachment"
             report(f"Attaching VHDX {index}/4 — Slot {member.device.slot}")
-            _assert_owned_file(member)
-            member.attach_attempted = True
-            member.disk = replace(
-                active.attach(member.path, prepare_filesystem=False),
-                can_pool=None, cannot_pool_reasons=(), other_cannot_pool_reason_description="",
-            )
+            with member.owner.guard():
+                member.attach_attempted = True
+                member.disk = replace(
+                    active.attach(member.path, prepare_filesystem=False),
+                    can_pool=None, cannot_pool_reasons=(), other_cannot_pool_reason_description="",
+                )
+                # Keep the creation-owned file pinned across attach and native
+                # capture. Do not hold a separate RW virtual handle while
+                # DiskPart attaches the image. Failed attach grants no receipt.
+                member.attachment = capture_attachment(member.path, member.owner)
+                member.attachment.confirm(member.disk)
+            if receipt is not None:
+                receipt(member.result())
             disk = member.disk
             if not _is_file_backed_virtual(disk.bus_type) or not disk.size_is_exact or disk.size_bytes != ELIGIBILITY_PROBE_BYTES:
                 raise VhdxProbeError("Attached virtual type/8 GiB size could not be verified.")
@@ -372,30 +428,46 @@ def validate_vhdxs_together(
             errors = []
             if member.attach_attempted:
                 try:
-                    _assert_owned_file(member)
-                    active.detach(member.path)
+                    if member.owner is None or member.attachment is None:
+                        raise VhdxProbeError("No original file/attachment receipt; detach is forbidden.")
+                    member.attachment.detach()
                 except Exception as error:
                     member.may_remain_attached = True
                     errors.append(f"Detach failed: {error}")
-            if member.owned and not member.may_remain_attached:
+                    if getattr(error, "details", ""):
+                        log(f"Slot {member.device.slot}: detach diagnostics: {error.details}")
+            if member.attachment is not None:
                 try:
-                    if not member.root.is_dir():
-                        raise VhdxProbeError("Host filesystem is unavailable; temporary-file deletion could not be verified.")
-                    if member.path.exists():
-                        _assert_owned_file(member)
-                        member.path.unlink()
+                    # Release the virtual handle before exact-file deletion.
+                    member.attachment.close()
+                except Exception as error:
+                    member.may_remain_attached = True
+                    errors.append(f"Attachment handle release failed: {error}")
+            if member.owner is not None and not member.may_remain_attached:
+                try:
+                    # Independently revalidate and delete by handle. A missing
+                    # pathname cannot prove the original object was deleted.
+                    member.owner.delete()
                 except Exception as error:
                     errors.append(f"Delete failed: {error}")
-            if member.owned and (member.path.exists() or member.may_remain_attached or errors):
-                member.leftover = str(member.path)
+            elif member.owner is None and member.creation_attempted:
+                errors.append("No creation-time ownership receipt; partial creation or moved artifact cannot be excluded.")
+            if member.owner is not None:
+                try:
+                    member.owner.close()
+                except Exception as error:  # noqa: BLE001 - Continue other members' cleanup.
+                    errors.append(f"Ownership handle release failed: {error}")
             member.cleanup = (
-                "; ".join(errors) if errors else
-                "Detached and temporary file deleted" if member.owned and member.attach_attempted else
-                "Temporary file deleted; never attached" if member.owned else
+                "FAILED: UNPROVEN / INCOMPLETE: " + "; ".join(errors) if errors else
+                "Detached and temporary file deleted" if member.owner is not None and member.attach_attempted else
+                "Temporary file deleted; never attached" if member.owner is not None else
                 "No owned temporary file"
             )
             if errors:
                 member.status = "CLEANUP FAILED"
+                member.leftover = str(member.path)
+                log(f"Slot {member.device.slot}: original cleanup identity={member.cleanup_identity()!r}")
+                log(f"Slot {member.device.slot}: original attachment receipt={member.result().cleanup_attachment_identity!r}")
             # Remove only empty directories created by this invocation.
             for folder, created in ((member.folder, member.folder_created), (member.parent, member.parent_created)):
                 if created:
@@ -404,18 +476,14 @@ def validate_vhdxs_together(
                     except OSError:
                         pass
             log(f"Slot {member.device.slot}: cleanup={member.cleanup}; leftover={member.leftover or 'none'}; may remain attached={member.may_remain_attached}.")
-    results = tuple(VhdxTogetherMember(
-        slot=member.device.slot, vhdx_path=str(member.path), disk=member.disk,
-        identity_verified=member.verified, status=member.status, reason=member.reason,
-        cleanup_status=member.cleanup, leftover_path=member.leftover,
-        may_remain_attached=member.may_remain_attached,
-    ) for member in members)
+    results = tuple(member.result() for member in members)
     missing = {item.slot for item in devices if item.slot in (1, 2, 3, 4)} - {item.slot for item in results}
     results += tuple(VhdxTogetherMember(
         slot=slot, vhdx_path="", disk=None, identity_verified=False,
         status="FAILED" if stage.startswith(f"Slot {slot} ") else "NOT TESTED",
         reason=failure if stage.startswith(f"Slot {slot} ") else "Validation stopped before this member.",
         cleanup_status="No temporary file created",
+        source_identity=next(_device_identity(item) or "" for item in devices if item.slot == slot),
     ) for slot in sorted(missing))
     results = tuple(sorted(results, key=lambda item: item.slot))
     ready = sum(member.status == "READY" for member in results)

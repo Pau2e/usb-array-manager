@@ -6,6 +6,7 @@ import tomllib
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -25,6 +26,8 @@ class InventoryBenchmarkTabTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch("usb_array_manager.ui.main_window.HostWriteTarget",
+                                      return_value=SimpleNamespace(root=self.root, revalidate=lambda: None)))
         for name, store in (
             ("SlotStore", SlotStore(self.root / "slots.json")),
             ("BenchmarkStore", BenchmarkStore(self.root / "benchmarks.json")),
@@ -146,11 +149,11 @@ class InventoryBenchmarkTabTests(unittest.TestCase):
         self.assertTrue(self.window._assign_slot_button.isEnabled())
 
     def test_current_runtime_package_and_project_versions_match(self):
-        self.assertEqual(__version__, "0.8.0")
-        self.assertIn("USB Array Manager 0.8.0", self.window.windowTitle())
-        self.assertEqual(importlib.metadata.version("usb-array-manager"), "0.8.0")
+        self.assertEqual(__version__, "0.8.1")
+        self.assertIn("USB Array Manager 0.8.1", self.window.windowTitle())
+        self.assertEqual(importlib.metadata.version("usb-array-manager"), "0.8.1")
         project = Path(__file__).resolve().parents[1]
-        self.assertEqual(tomllib.loads((project / "pyproject.toml").read_text())["project"]["version"], "0.8.0")
+        self.assertEqual(tomllib.loads((project / "pyproject.toml").read_text())["project"]["version"], "0.8.1")
         self.assertNotIn("0.7.5.2", self.window.windowTitle())
 
     def test_switching_tabs_preserves_results_slots_selection_and_models(self):

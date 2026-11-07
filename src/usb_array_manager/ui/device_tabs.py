@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from html import escape
 
-from PySide6.QtCore import QDateTime, Qt, Signal
+from PySide6.QtCore import QDateTime, Qt, Signal, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager import __version__
+from usb_array_manager.services.application_logging import log_event, log_path, logging_status
 from usb_array_manager.models.raid_backend import SUPPORTED, BackendAssessment
 from usb_array_manager.models.storage_device import StorageDevice
 from usb_array_manager.models.vhdx_probe import (
@@ -34,13 +37,14 @@ from usb_array_manager.models.vhdx_probe import (
     VhdxProbeResult,
     VhdxTogetherResult,
 )
-from usb_array_manager.services.production_planning import ProductionPlan
+from usb_array_manager.services.production_planning import ProductionPlan, ReadinessCheck
 from usb_array_manager.ui.device_table_model import (
     BenchmarkTableModel,
     OverviewTableModel,
 )
 from usb_array_manager.ui.host_preparation import HostPreparationPage
 from usb_array_manager.ui.production_readiness import ProductionReadinessTab
+from usb_array_manager.ui.production_vhdx import ProductionVhdxPage
 
 
 def _configured_table(model) -> QTableView:
@@ -173,21 +177,48 @@ class LogsTab(QWidget):
         self.output.setReadOnly(True)
         self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.clear_button = QPushButton("Clear visible log")
-        self.clear_button.clicked.connect(self.output.clear)
+        self.clear_button.clicked.connect(self._clear_visible)
+        self.file_status = QLabel()
+        self.file_status.setWordWrap(True)
+        self.file_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.open_logs_button = QPushButton("Open log folder")
+        self.open_logs_button.clicked.connect(self._open_log_folder)
+        self._log_status_timer = QTimer(self)
+        self._log_status_timer.timeout.connect(self._refresh_log_status)
+        self._log_status_timer.start(1000)
+        self._refresh_log_status()
 
         actions = QHBoxLayout()
         actions.addStretch(1)
+        actions.addWidget(self.open_logs_button)
         actions.addWidget(self.clear_button)
 
         layout = QVBoxLayout(self)
         layout.addWidget(title)
         layout.addWidget(note)
+        layout.addWidget(self.file_status)
         layout.addWidget(self.output, 1)
         layout.addLayout(actions)
 
     def add_entry(self, category: str, message: str) -> None:
+        log_event(category, message)
         timestamp = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
         self.output.appendPlainText(f"[{timestamp}] {category}: {message}")
+
+    def _clear_visible(self):
+        log_event("Logs", "Visible log cleared; permanent TXT files retained.")
+        self.output.clear()
+
+    def _refresh_log_status(self):
+        status = logging_status()
+        self.file_status.setText(status)
+        self.file_status.setStyleSheet("color: #b00020;" if not status.startswith("Permanent log:") else "")
+        self.open_logs_button.setEnabled(log_path() is not None)
+
+    def _open_log_folder(self):
+        path = log_path()
+        if path is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
 
 class BackendDeploymentTab(QWidget):
@@ -195,12 +226,17 @@ class BackendDeploymentTab(QWidget):
     probe_requested = Signal(int)
     probe_all_requested = Signal()
     together_requested = Signal()
+    cleanup_recheck_requested = Signal()
     performance_requested = Signal(int)
     performance_all_requested = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._assessments: dict[str, BackendAssessment] = {}
+        self._current_assessment: BackendAssessment | None = None
+        self._production_plan: ProductionPlan | None = None
+        self._cleanup_blocker = ""
+        self._cleanup_recheck_running = False
         self._probe_running = False
         self._successful_probe_identities: dict[int, str] = {}
         self._device_identities: dict[int, str] = {}
@@ -208,7 +244,7 @@ class BackendDeploymentTab(QWidget):
         title.setStyleSheet("font-size: 18px; font-weight: 600;")
         safety = QLabel(
             f"Production deployment remains PREVIEW ONLY. Version {__version__} adds separately confirmed "
-            "destructive host preparation. VHDX tests remain temporary."
+            "host preparation and persistent production VHDX file creation/verification. The 8 GiB capability tests remain temporary."
         )
         safety.setStyleSheet("color: #b00020; font-weight: 700;")
         safety.setWordWrap(True)
@@ -232,6 +268,27 @@ class BackendDeploymentTab(QWidget):
         self.probe_button = QPushButton("Probe VHDX Backend (8 GiB)")
         self.probe_all_button = QPushButton("Probe All 4")
         self.together_button = QPushButton("Validate 4 VHDXs Together")
+        self.cleanup_recheck_button = QPushButton("Recheck cleanup (read-only)")
+        self.cleanup_recheck_button.setVisible(False)
+        self.cleanup_recheck_button.clicked.connect(self.cleanup_recheck_requested.emit)
+        self.cleanup_recheck_result = QGroupBox("Read-only cleanup check")
+        cleanup_layout = QVBoxLayout(self.cleanup_recheck_result)
+        self.cleanup_recheck_status = QLabel("Cleanup needs review.")
+        self.cleanup_recheck_status.setWordWrap(True)
+        self.cleanup_recheck_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.cleanup_recheck_progress = QProgressBar()
+        self.cleanup_recheck_progress.setRange(0, 0)
+        self.cleanup_recheck_progress.setTextVisible(False)
+        self.cleanup_recheck_progress.setMaximumHeight(8)
+        self.cleanup_recheck_progress.setVisible(False)
+        self.cleanup_recheck_details = QPlainTextEdit()
+        self.cleanup_recheck_details.setReadOnly(True)
+        self.cleanup_recheck_details.setMaximumHeight(130)
+        self.cleanup_recheck_details.setAccessibleName("Cleanup check evidence and next steps")
+        cleanup_layout.addWidget(self.cleanup_recheck_status)
+        cleanup_layout.addWidget(self.cleanup_recheck_progress)
+        cleanup_layout.addWidget(self.cleanup_recheck_details)
+        self.cleanup_recheck_result.setVisible(False)
         self.performance_button = QPushButton("Run VHDX Performance Test")
         self.performance_button.setEnabled(False)
         self.performance_runs = QComboBox()
@@ -293,13 +350,22 @@ class BackendDeploymentTab(QWidget):
         probe_layout.addLayout(controls)
         together_controls = QHBoxLayout()
         together_controls.addWidget(self.together_button)
+        together_controls.addWidget(self.cleanup_recheck_button)
         together_controls.addStretch(1)
         probe_layout.addLayout(together_controls)
+        probe_layout.addWidget(self.cleanup_recheck_result)
         probe_layout.addLayout(performance_controls)
         probe_details = QWidget()
         form = QFormLayout(probe_details)
         form.setContentsMargins(0, 6, 0, 0)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.single_probe_result_label = QLabel("Last single-probe result — not run")
+        self.single_probe_result_label.setWordWrap(True)
+        self.single_probe_result_label.setToolTip(
+            "These details describe the last individual probe. "
+            "Validate 4 VHDXs Together has separate batch results."
+        )
+        form.addRow(self.single_probe_result_label)
         form.addRow("Temporary VHDX path", self.vhdx_path)
         form.addRow("Attach status", self.vhdx_attach)
         form.addRow("Virtual disk identity", self.vhdx_identity)
@@ -436,6 +502,8 @@ class BackendDeploymentTab(QWidget):
         self.workflow_tabs = QTabWidget()
         self.workflow_tabs.addTab(self.workspace_splitter, "Evaluation / deployment preview")
         self.workflow_tabs.addTab(self.host_preparation, "Host Preparation")
+        self.production_vhdx = ProductionVhdxPage()
+        self.workflow_tabs.addTab(self.production_vhdx, "Production VHDX files")
 
         layout = QVBoxLayout(self)
         layout.addWidget(title)
@@ -458,7 +526,84 @@ class BackendDeploymentTab(QWidget):
         self._backend_selected(self.backend_selector.currentText())
 
     def set_production_plan(self, plan: ProductionPlan) -> None:
+        self._production_plan = plan
+        self._render_production_plan()
+
+    def _render_production_plan(self) -> None:
+        self._render_prerequisite_summary()
+        plan = self._production_plan
+        if plan is None:
+            return
+        if self._cleanup_blocker:
+            # Presentation only: never change the backend's original proof/plan.
+            plan = replace(
+                plan, status="BLOCKED",
+                checks=(*plan.checks, ReadinessCheck(
+                    "Temporary VHDX cleanup", "BLOCKED", self._cleanup_blocker,
+                )),
+                preview="PREVIEW ONLY — BLOCKED — temporary VHDX cleanup unresolved\n" + plan.preview,
+            )
         self.production_readiness.set_plan(plan)
+
+    def _render_prerequisite_summary(self) -> None:
+        """Capability alone cannot establish current host preparation readiness."""
+        assessment = self._current_assessment
+        blocked = False
+        detail = ""
+        if self._cleanup_blocker:
+            summary = "Production prerequisites: BLOCKED — temporary VHDX cleanup unresolved."
+            blocked, detail = True, self._cleanup_blocker
+        elif assessment is not None and assessment.backend_name != "VHDX-backed Storage Spaces":
+            summary = assessment.explanation.replace("Production deployment:", "Production prerequisites:")
+            blocked = bool(assessment.blockers)
+            detail = "\n".join(assessment.blockers)
+        elif self._production_plan is None:
+            summary = "Production prerequisites: BLOCKED — current readiness checks pending."
+            blocked = True
+        else:
+            plan = self._production_plan
+            reasons = [f"{check.name}: {check.detail}" for check in plan.checks if check.status == "BLOCKED"]
+            if assessment is not None:
+                reasons.extend(assessment.blockers)
+            blocked = plan.status == "BLOCKED" or bool(reasons)
+            summary = (
+                "Production prerequisites: BLOCKED — see Production readiness."
+                if blocked else "Production prerequisites: READY"
+            )
+            detail = "\n".join(reasons)
+        self.explanation.setText(summary + "\nProduction deployment: PREVIEW ONLY")
+        self.explanation.setStyleSheet("color: #b00020;" if blocked else "")
+        self.explanation.setToolTip(detail)
+
+    def set_cleanup_blocker(self, reason: str) -> None:
+        """Display the controller's cleanup latch; only proven recovery clears it."""
+        changed = reason != self._cleanup_blocker
+        self._cleanup_blocker = reason
+        if reason and (changed or self.cleanup_recheck_result.isHidden()):
+            self.set_cleanup_recheck_status(
+                "Cleanup needs review. Use the read-only check to inspect its evidence.",
+                reason,
+            )
+        elif changed and not reason and not self.cleanup_recheck_result.isHidden():
+            self.set_cleanup_recheck_status("The saved cleanup block is clear.")
+        if self._current_assessment is not None:
+            self.set_assessment(self._current_assessment)
+        self._render_production_plan()
+        self._update_probe_controls()
+
+    def set_cleanup_recheck_status(self, message: str, details: str = "", *, running: bool = False) -> None:
+        """Keep the latest inspection result visible without a blocking dialog."""
+        self._cleanup_recheck_running = running
+        self.cleanup_recheck_result.setVisible(True)
+        self.cleanup_recheck_status.setText(message)
+        self.cleanup_recheck_status.setStyleSheet("font-weight: 600;")
+        self.cleanup_recheck_details.setPlainText(details)
+        self.cleanup_recheck_details.setVisible(bool(details))
+        self.cleanup_recheck_progress.setVisible(running)
+        self.cleanup_recheck_button.setText(
+            "Checking cleanup…" if running else "Recheck cleanup (read-only)"
+        )
+        self.cleanup_recheck_button.setEnabled(not running and not self._probe_running)
 
     def set_devices(self, devices: tuple[StorageDevice, ...] | list[StorageDevice]) -> None:
         previous = self.vhdx_slot.currentData()
@@ -467,11 +612,15 @@ class BackendDeploymentTab(QWidget):
             for device in devices
             if device.slot is not None and device.is_connected
         }
-        self.vhdx_slot.clear()
-        for device in devices:
-            if device.slot is not None and device.is_connected:
-                label = f"Slot {device.slot} — {device.model or 'USB device'}"
-                self.vhdx_slot.addItem(label, device.slot)
+        choices = [(f"Slot {device.slot} — {device.model or 'USB device'}", device.slot)
+                   for device in devices if device.slot is not None and device.is_connected]
+        old = [(self.vhdx_slot.itemText(i), self.vhdx_slot.itemData(i)) for i in range(self.vhdx_slot.count())]
+        if old != choices:
+            self.vhdx_slot.blockSignals(True)
+            self.vhdx_slot.clear()
+            for label, slot in choices:
+                self.vhdx_slot.addItem(label, slot)
+            self.vhdx_slot.blockSignals(False)
         index = self.vhdx_slot.findData(previous)
         if index >= 0:
             self.vhdx_slot.setCurrentIndex(index)
@@ -479,6 +628,7 @@ class BackendDeploymentTab(QWidget):
 
     def set_probe_running(self, running: bool) -> None:
         self._probe_running = running
+        self.cleanup_recheck_button.setEnabled(not running and not self._cleanup_recheck_running)
         self.probe_button.setEnabled(not running)
         self.probe_all_button.setEnabled(not running and self.vhdx_slot.count() == 4)
         self.vhdx_slot.setEnabled(not running)
@@ -524,6 +674,18 @@ class BackendDeploymentTab(QWidget):
         self.set_probe_batch_summary(["Validating four temporary VHDXs together."])
 
     def set_together_result(self, result: VhdxTogetherResult) -> None:
+        unresolved = [
+            f"Slot {member.slot}: {member.cleanup_status}; "
+            f"artifact: {member.leftover_path or member.vhdx_path or 'identity unavailable'}"
+            for member in result.members
+            if member.leftover_path or member.may_remain_attached
+            or member.status == "CLEANUP FAILED"
+            or any(word in member.cleanup_status.upper() for word in ("FAILED", "UNPROVEN", "INCOMPLETE"))
+        ]
+        if unresolved:
+            self.set_cleanup_blocker("Temporary VHDX cleanup unresolved:\n" + "\n".join(unresolved))
+        # A newer result cannot prove that an earlier unresolved artifact is gone.
+        # The controller clears this presentation latch after strong reconciliation.
         self.together_table.setRowCount(len(result.members))
         for row, member in enumerate(result.members):
             disk = member.disk
@@ -557,6 +719,7 @@ class BackendDeploymentTab(QWidget):
         self.set_probe_batch_summary([f"{result.status}: {result.explanation}", *leftovers])
 
     def set_probe_result(self, result: VhdxProbeResult) -> None:
+        self.single_probe_result_label.setText(f"Last single-probe result — Slot {result.slot}")
         index = self.vhdx_slot.findData(result.slot)
         if index >= 0:
             self.vhdx_slot.setCurrentIndex(index)
@@ -611,6 +774,11 @@ class BackendDeploymentTab(QWidget):
             self.vhdx_benchmark.setText("Not run")
             self.vhdx_overhead.setText("Not measured")
 
+    def invalidate_connection_proofs(self, slots) -> None:
+        for slot in slots:
+            self._successful_probe_identities.pop(slot, None)
+        self._update_probe_controls()
+
     def _backend_selected(self, name: str) -> None:
         assessment = self._assessments.get(name)
         if assessment is not None:
@@ -632,6 +800,8 @@ class BackendDeploymentTab(QWidget):
             self.performance_requested.emit(int(slot))
 
     def _update_probe_controls(self) -> None:
+        available = not self._probe_running and not self._cleanup_blocker
+        self.probe_button.setEnabled(available)
         slot = self.vhdx_slot.currentData()
         identity = self._device_identities.get(slot) if slot is not None else None
         probe_succeeded = (
@@ -640,7 +810,7 @@ class BackendDeploymentTab(QWidget):
             and self._successful_probe_identities.get(slot) == identity
         )
         self.performance_button.setEnabled(
-            not self._probe_running and probe_succeeded
+            available and probe_succeeded
         )
         all_slots_ready = (
             len(self._device_identities) == 4
@@ -650,16 +820,17 @@ class BackendDeploymentTab(QWidget):
             )
         )
         self.probe_all_button.setEnabled(
-            not self._probe_running and self.vhdx_slot.count() == 4
+            available and self.vhdx_slot.count() == 4
         )
         self.together_button.setEnabled(
-            not self._probe_running and self.vhdx_slot.count() == 4
+            available and self.vhdx_slot.count() == 4
         )
         self.performance_all_button.setEnabled(
-            not self._probe_running and all_slots_ready
+            available and all_slots_ready
         )
 
     def set_assessment(self, assessment: BackendAssessment) -> None:
+        self._current_assessment = assessment
         self.backend_name.setText(f"Backend: {assessment.backend_name}")
         colors = {
             "SUPPORTED": "#137333",
@@ -674,7 +845,7 @@ class BackendDeploymentTab(QWidget):
             f"color: {colors.get(assessment.status, '#555')}; "
             "font-size: 16px; font-weight: 700;"
         )
-        self.explanation.setText(assessment.explanation)
+        self._render_prerequisite_summary()
         self.drive_table.setRowCount(len(assessment.drives))
         for row, drive in enumerate(assessment.drives):
             values = (
@@ -696,9 +867,10 @@ class BackendDeploymentTab(QWidget):
                 self.drive_table.setItem(row, column, item)
 
         sections: list[str] = []
-        if assessment.blockers:
+        blockers = (*assessment.blockers, self._cleanup_blocker) if self._cleanup_blocker else assessment.blockers
+        if blockers:
             sections.append("<b>Safety blockers</b><ul>" + "".join(
-                f"<li>{escape(item)}</li>" for item in assessment.blockers
+                f"<li>{escape(item)}</li>" for item in blockers
             ) + "</ul>")
         if assessment.requirements:
             sections.append("<b>Requirements / unknowns</b><ul>" + "".join(

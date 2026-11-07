@@ -7,11 +7,18 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from usb_array_manager.services.application_logging import logged_operation, logged_callback
+
 from usb_array_manager.models.benchmark_result import BenchmarkResult
+from usb_array_manager.services.temporary_file_owner import (
+    FileOwnershipError,
+    OwnedTemporaryFile,
+)
 from usb_array_manager.services.windows_unbuffered_io import (
     AlignedBuffer,
     UnbufferedFile,
@@ -81,6 +88,7 @@ def check_benchmark_target(root: Path, settings: BenchmarkSettings) -> int:
     return free_bytes
 
 
+@logged_operation
 def run_benchmark(
     root: Path,
     slot: int,
@@ -90,12 +98,13 @@ def run_benchmark(
     include_random_4k: bool = False,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> BenchmarkResult:
     active_settings = settings or BenchmarkSettings()
     check_benchmark_target(root, active_settings)
     _validate_alignment(root, active_settings, include_random_4k)
     cancel = cancel_event or threading.Event()
-    report = progress or (lambda _percent, _message: None)
+    report = logged_callback("Benchmark progress", progress)
 
     temporary_directory = root / f".usb_array_manager_benchmark_{uuid.uuid4().hex}"
     temporary_file = temporary_directory / "temporary-test-file.bin"
@@ -103,22 +112,34 @@ def run_benchmark(
     operation_error: Exception | None = None
     cleanup_error: OSError | None = None
     temporary_directory_created = False
+    owner: OwnedTemporaryFile | None = None
+
+    def remember_created_file(file: UnbufferedFile) -> None:
+        nonlocal owner
+        if file.path != temporary_file or owner is not None:
+            raise FileOwnershipError("Conflicting or duplicate benchmark creation receipt")
+        owner = OwnedTemporaryFile.from_created_handle(temporary_file, file.handle)
 
     try:
+        if before_write is not None:
+            before_write()
         temporary_directory.mkdir(exist_ok=False)
         temporary_directory_created = True
         write_metrics = _sequential_write(
-            temporary_file, active_settings, report, cancel
+            temporary_file, active_settings, report, cancel, before_write,
+            created_file_callback=remember_created_file,
         )
+        if owner is None:
+            raise FileOwnershipError("Benchmark creation returned no ownership receipt")
         read_mbps = _sequential_read(
-            temporary_file, active_settings, report, cancel
+            temporary_file, active_settings, report, cancel, owner=owner,
         )
 
         random_read_iops: float | None = None
         random_write_iops: float | None = None
         if include_random_4k:
             random_read_iops, random_write_iops = _random_4k(
-                temporary_file, active_settings, report, cancel
+                temporary_file, active_settings, report, cancel, before_write, owner=owner,
             )
 
         qualification = qualify_result(
@@ -126,7 +147,6 @@ def run_benchmark(
             write_metrics.sustained_mbps,
             write_metrics.stability_cv,
         )
-        report(100, "Benchmark complete")
         result = BenchmarkResult(
             slot=slot,
             tested_at=datetime.now(timezone.utc).isoformat(),
@@ -146,10 +166,26 @@ def run_benchmark(
     finally:
         if temporary_directory_created:
             try:
-                temporary_file.unlink(missing_ok=True)
+                if owner is None:
+                    raise FileOwnershipError("No proven creation receipt; no file deletion authorized")
+                if isinstance(operation_error, FileOwnershipError):
+                    raise FileOwnershipError("Ownership proof failed during the benchmark; file preserved")
+                owner.delete()
                 temporary_directory.rmdir()
             except OSError as error:
                 cleanup_error = error
+            finally:
+                if owner is not None:
+                    try:
+                        owner.close()
+                    except OSError as error:
+                        cleanup_error = error
+
+    if cleanup_error is not None:
+        cleanup_error = FileOwnershipError(
+            f"UNPROVEN / INCOMPLETE: {cleanup_error}; path={temporary_file}; "
+            f"original_identity={owner.identity if owner is not None else None!r}"
+        )
 
     if operation_error is not None:
         if cleanup_error is not None:
@@ -163,6 +199,7 @@ def run_benchmark(
         ) from cleanup_error
     if result is None:
         raise BenchmarkError("Benchmark ended without a result.")
+    report(100, "Benchmark complete")
     return result
 
 
@@ -179,6 +216,9 @@ def _sequential_write(
     settings: BenchmarkSettings,
     report: ProgressCallback,
     cancel: threading.Event,
+    before_write: Callable[[], None] | None = None,
+    *,
+    created_file_callback: Callable[[UnbufferedFile], None],
 ) -> _WriteMetrics:
     total_written = 0
     sample_written = 0
@@ -188,8 +228,12 @@ def _sequential_write(
     report(0, "Writing temporary benchmark file")
     with (
         AlignedBuffer(settings.block_size_bytes, fill_random=True) as buffer,
+        _write_guard(before_write),
         UnbufferedFile.create_for_sequential_write(path) as file,
     ):
+        # CREATE_NEW and share=0 bind creation to this exact object. Capture its
+        # strong identity before the first write, outside the measured interval.
+        created_file_callback(file)
         start = time.perf_counter()
         sample_start = start
         while total_written < settings.file_size_bytes:
@@ -241,6 +285,8 @@ def _sequential_read(
     settings: BenchmarkSettings,
     report: ProgressCallback,
     cancel: threading.Event,
+    *,
+    owner: OwnedTemporaryFile,
 ) -> float:
     total_read = 0
     report(55, "Reading temporary benchmark file")
@@ -248,6 +294,7 @@ def _sequential_read(
         AlignedBuffer(settings.block_size_bytes) as buffer,
         UnbufferedFile.open_for_sequential_read(path) as file,
     ):
+        owner.verify_handle(file.handle)
         start = time.perf_counter()
         while total_read < settings.file_size_bytes:
             _raise_if_cancelled(cancel)
@@ -269,6 +316,9 @@ def _random_4k(
     settings: BenchmarkSettings,
     report: ProgressCallback,
     cancel: threading.Event,
+    before_write: Callable[[], None] | None = None,
+    *,
+    owner: OwnedTemporaryFile,
 ) -> tuple[float, float]:
     operation_count = settings.random_4k_operations
     if operation_count <= 0:
@@ -280,8 +330,11 @@ def _random_4k(
     offsets = [generator.randrange(block_count) * block_size for _ in range(operation_count)]
     with (
         AlignedBuffer(block_size, fill_random=True) as buffer,
+        _write_guard(before_write),
         UnbufferedFile.open_for_random_access(path) as file,
     ):
+        # Prove the actual exclusive handle, not a path checked before opening.
+        owner.verify_handle(file.handle)
         report(90, "Running optional random 4K write test")
         write_start = time.perf_counter()
         for index, offset in enumerate(offsets):
@@ -305,6 +358,14 @@ def _random_4k(
             time.perf_counter() - read_start, 1e-9
         )
     return read_iops, write_iops
+
+
+def _write_guard(before_write: Callable[[], None] | None):
+    # Execute after buffer allocation, immediately before opening a writing
+    # handle, and outside the timed measurements. Existing handles bind the file.
+    if before_write is not None:
+        before_write()
+    return nullcontext()
 
 
 def _validate_alignment(

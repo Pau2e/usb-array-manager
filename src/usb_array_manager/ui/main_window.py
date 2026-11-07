@@ -19,10 +19,14 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager import __version__
+from usb_array_manager.services.application_logging import log_event, log_exception
+from usb_array_manager.services.production_vhdx import ProductionManifest, ProductionVhdxService
+from usb_array_manager.ui.production_vhdx import ProductionWorker, ProductionConfirmationDialog
 from usb_array_manager.models.benchmark_result import BenchmarkResult
 from usb_array_manager.models.raid_backend import (
     NEEDS_ADMINISTRATOR,
     SUPPORTED,
+    UNKNOWN,
     BackendAssessment,
 )
 from usb_array_manager.models.saved_raid10_plan import SavedRaid10Plan
@@ -50,6 +54,7 @@ from usb_array_manager.services.benchmark_store import (
 )
 from usb_array_manager.services.device_monitor import WindowsDeviceEventFilter
 from usb_array_manager.services.host_health import describe_health
+from usb_array_manager.services.host_write_target import HostWriteTarget
 from usb_array_manager.services.host_preparation import (
     HostPreparationService,
     PreparationError,
@@ -60,6 +65,7 @@ from usb_array_manager.services.production_planning import (
     gib,
     plan_production,
     validation_fingerprint,
+    with_preparation_readiness,
 )
 from usb_array_manager.services.raid10_plan_store import (
     Raid10PlanStore,
@@ -76,6 +82,7 @@ from usb_array_manager.services.slot_store import (
     SlotStoreError,
 )
 from usb_array_manager.services.vhdx_probe import probe_vhdx_backend
+from usb_array_manager.services.probe_cleanup import ProbeCleanupGate, ProbeCleanupBlocked
 from usb_array_manager.services.windows_cim import (
     DeviceDetectionError,
     detect_usb_storage_devices,
@@ -88,10 +95,12 @@ from usb_array_manager.ui.device_tabs import (
 )
 from usb_array_manager.ui.host_preparation import (
     HostConfirmationDialog,
+    HostConnectionDialog,
     HostPreparationThread,
 )
 from usb_array_manager.ui.raid10_planner_dialog import Raid10PlannerDialog
 from usb_array_manager.ui.vhdx_together_worker import VhdxTogetherThread
+from usb_array_manager.ui.inventory_refresh import InventorySnapshot, inventory_key, safety_key, observe_production_files, describe_safety_change
 
 
 class DeviceScanThread(QThread):
@@ -99,14 +108,28 @@ class DeviceScanThread(QThread):
     scan_failed = Signal(str)
 
     def run(self) -> None:
+        log_event("Inventory worker", "Started read-only device scan.")
         try:
             devices = detect_usb_storage_devices()
+            observer = getattr(self, 'production_observer', None)
+            if observer:
+                try:
+                    production = observer()
+                except Exception as error:
+                    log_exception("Inventory worker", "Production observation failed during device scan.", error)
+                    production = dict(error=str(error))
+                result = InventorySnapshot(tuple(devices), production)
+            else:
+                result = devices
         except DeviceDetectionError as error:
+            log_exception("Inventory worker", "Device scan failed.", error)
             self.scan_failed.emit(str(error))
         except Exception as error:
+            log_exception("Inventory worker", "Unexpected device scan failure.", error)
             self.scan_failed.emit(f"Unexpected detection error: {error}")
         else:
-            self.scan_succeeded.emit(devices)
+            log_event("Inventory worker", f"Completed: {result!r}")
+            self.scan_succeeded.emit(result)
 
 
 class BenchmarkThread(QThread):
@@ -123,6 +146,7 @@ class BenchmarkThread(QThread):
         settings: BenchmarkSettings,
         include_random_4k: bool,
         parent: QWidget | None = None,
+        *, device: StorageDevice,
     ) -> None:
         super().__init__(parent)
         self._root = root
@@ -130,29 +154,39 @@ class BenchmarkThread(QThread):
         self._drive_letter = drive_letter
         self._settings = settings
         self._include_random_4k = include_random_4k
+        self._device = device
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
+        log_event("Benchmark worker", f"Slot {self._slot}: cancellation requested.")
         self._cancel_event.set()
 
     def run(self) -> None:
+        log_event("Benchmark worker", f"Started: slot={self._slot}; target={self._device!r}; settings={self._settings!r}; random_4k={self._include_random_4k}")
         try:
+            target = HostWriteTarget(self._device)
+            target.revalidate()
             result = run_benchmark(
-                self._root,
+                target.root,
                 self._slot,
                 self._drive_letter,
                 settings=self._settings,
                 include_random_4k=self._include_random_4k,
                 progress=self.progress_changed.emit,
                 cancel_event=self._cancel_event,
+                before_write=target.revalidate,
             )
-        except BenchmarkCancelled:
+        except BenchmarkCancelled as error:
+            log_event("Benchmark worker", f"Slot {self._slot}: cancelled: {error}")
             self.benchmark_cancelled.emit()
         except (BenchmarkError, OSError) as error:
+            log_exception("Benchmark worker", f"Slot {self._slot}: benchmark failed.", error)
             self.benchmark_failed.emit(str(error))
         except Exception as error:
+            log_exception("Benchmark worker", f"Slot {self._slot}: unexpected benchmark failure.", error)
             self.benchmark_failed.emit(f"Unexpected benchmark error: {error}")
         else:
+            log_event("Benchmark worker", f"Completed: {result!r}")
             self.benchmark_succeeded.emit(result)
 
 
@@ -173,9 +207,11 @@ class VhdxProbeThread(QThread):
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
+        log_event("VHDX probe worker", f"Slot {self._device.slot}: cancellation requested.")
         self._cancel_event.set()
 
     def run(self) -> None:
+        log_event("VHDX probe worker", f"Started: performance={self._performance}; target={self._device!r}")
         try:
             result = probe_vhdx_backend(
                 self._device,
@@ -184,8 +220,10 @@ class VhdxProbeThread(QThread):
                 diagnostic_callback=self.diagnostic.emit,
             )
         except Exception as error:
+            log_exception("VHDX probe worker", "Unexpected VHDX probe failure.", error)
             self.probe_failed.emit(f"Unexpected VHDX probe error: {error}")
         else:
+            log_event("VHDX probe worker", f"Completed: {result!r}")
             self.probe_finished.emit(result)
 
 
@@ -227,10 +265,26 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self._scan_thread: DeviceScanThread | None = None
+        self._scan_background = False
+        self._inventory_epoch = 0
+        self._last_poll_inventory = None
+        self._slot_configuration_error = ""
+        self._last_production_observation = None
         self._benchmark_thread: BenchmarkThread | None = None
         self._vhdx_thread: VhdxProbeThread | None = None
         self._together_thread: VhdxTogetherThread | None = None
         self._host_thread: HostPreparationThread | None = None
+        self._production_thread = None
+        self._cleanup_thread = None
+        self._cleanup_recheck_outcome = None
+        self._cleanup_ui_reason = ""
+        self._connection_thread = None
+        self._connection_review_active = False
+        self._active_probe_receipt = None
+        self._active_together_receipts = None
+        self._production_review_active = False
+        self._pending_production_review = None
+        self._production_scan_pending = False
         self._host_review_active = False
         self._host_validation_at = None
         self._identity_diagnostic_signatures = {}
@@ -246,6 +300,7 @@ class MainWindow(QMainWindow):
         self._preparation_service = HostPreparationService(
             self._slot_store, PreparationStore(self._slot_store.path.parent / "host_preparation.json"),
         )
+        self._probe_cleanup_gate = ProbeCleanupGate(self._preparation_service.store)
         self._benchmark_store = BenchmarkStore()
         self._raid10_plan_store = Raid10PlanStore()
         self._saved_raid10_plan: SavedRaid10Plan | None = None
@@ -257,6 +312,11 @@ class MainWindow(QMainWindow):
         self._last_readiness_text: str | None = None
         windows_backend = WindowsStorageSpacesBackend()
         self._vhdx_backend = VhdxStorageSpacesBackend()
+        self._production_service = ProductionVhdxService(
+            self._preparation_service, self._vhdx_backend, lambda: self._saved_raid10_plan,
+            ProductionManifest(self._slot_store.path.parent / "production_vhdx.json"),
+            detector=lambda: self._preparation_service.detector(),
+        )
         self._raid_backends = {
             windows_backend.name: windows_backend,
             self._vhdx_backend.name: self._vhdx_backend,
@@ -288,10 +348,16 @@ class MainWindow(QMainWindow):
             lambda: self._start_vhdx_batch(performance=False, runs=1)
         )
         self._backend_tab.together_requested.connect(self._start_vhdx_together)
+        self._backend_tab.cleanup_recheck_requested.connect(self._recheck_probe_cleanup)
         self._backend_tab.host_preparation.prepare_requested.connect(self._start_host_preparation)
         self._backend_tab.host_preparation.recheck_requested.connect(self._recheck_host)
         self._backend_tab.host_preparation.identity_requested.connect(self._record_host_identity)
+        self._backend_tab.host_preparation.connection_requested.connect(self._review_host_connection)
         self._backend_tab.host_preparation.validation_requested.connect(self._start_host_validation)
+        self._backend_tab.production_vhdx.review_requested.connect(self._review_production_creation)
+        self._backend_tab.production_vhdx.resume_requested.connect(self._review_production_resume)
+        self._backend_tab.production_vhdx.inspect_requested.connect(self._inspect_production_files)
+        self._backend_tab.production_vhdx.verify_requested.connect(self._review_production_verification)
         self._backend_tab.performance_requested.connect(
             lambda slot: self._start_vhdx_probe(slot, performance=True)
         )
@@ -335,6 +401,9 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._backend_tab, "Backend / Deployment")
         self._tabs.addTab(self._logs_tab, "Logs / Details")
         self.setCentralWidget(self._tabs)
+        for tabs in self.findChildren(QTabWidget):
+            tabs.currentChanged.connect(lambda index, tabs=tabs: log_event("Navigation", tabs.tabText(index)))
+        self._update_cleanup_ui()
         self._rebuild_raid_workspace(preserve_state=False)
         if self._saved_raid10_plan is not None:
             self._log(
@@ -346,11 +415,11 @@ class MainWindow(QMainWindow):
         self._device_change_timer = QTimer(self)
         self._device_change_timer.setSingleShot(True)
         self._device_change_timer.setInterval(self.DEVICE_CHANGE_DEBOUNCE_MS)
-        self._device_change_timer.timeout.connect(self.refresh_devices)
+        self._device_change_timer.timeout.connect(self._poll_inventory)
 
         self._reconciliation_timer = QTimer(self)
         self._reconciliation_timer.setInterval(self.RECONCILIATION_INTERVAL_MS)
-        self._reconciliation_timer.timeout.connect(self.refresh_devices)
+        self._reconciliation_timer.timeout.connect(self._poll_inventory)
         self._reconciliation_timer.start()
 
         self._device_event_filter = WindowsDeviceEventFilter(
@@ -363,46 +432,173 @@ class MainWindow(QMainWindow):
 
         QTimer.singleShot(0, self.refresh_devices)
 
-    def refresh_devices(self) -> None:
-        if self._host_thread is not None or self._host_review_active:
+    def _poll_inventory(self):
+        self.refresh_devices(background=True)
+
+    def _inventory_blocks_actions(self):
+        return self._scan_thread is not None and not self._scan_background
+
+    def refresh_devices(self, checked=False, *, background=False) -> None:
+        if self._closing:
+            return
+        if self._storage_job_active():
             self._rescan_requested = True
             return
-        if self._scan_thread is not None and self._scan_thread.isRunning():
-            self._rescan_requested = True
+        if self._scan_thread is not None:
+            if not background:
+                self._rescan_requested = True
             return
 
         self._rescan_requested = False
-        self._status.setStyleSheet("")
-        self._status.setText("Scanning Windows device inventory…")
-        self._refresh_button.setEnabled(False)
+        self._scan_background = background
+        if not background:
+            self._status.setStyleSheet("")
+            self._status.setText("Scanning Windows device inventory…")
+            self._refresh_button.setEnabled(False)
 
         self._scan_thread = DeviceScanThread(self)
-        self._scan_thread.scan_succeeded.connect(self._show_devices)
-        self._scan_thread.scan_failed.connect(self._show_error)
+        epoch = self._inventory_epoch
+        service = self._production_service
+        self._scan_thread.production_observer = lambda: observe_production_files(service.manifest, service.runner_factory)
+        self._scan_thread.scan_succeeded.connect(lambda result: self._inventory_scan_completed(result, epoch, background))
+        self._scan_thread.scan_failed.connect(lambda message: self._inventory_scan_failed(message, epoch, background))
         self._scan_thread.finished.connect(self._scan_finished)
-        self._backend_tab.host_preparation.set_scanning(True)
+        if not background:
+            self._backend_tab.host_preparation.set_scanning(True)
+            self._backend_tab.production_vhdx.set_busy(self._storage_job_active(), scanning=True)
         self._scan_thread.start()
 
-    def _show_devices(self, devices: list[StorageDevice]) -> None:
-        for previous in self._connected_devices:
-            if not any(physical_matches(previous, current)
-                       and validation_fingerprint(previous) == validation_fingerprint(current)
-                       for current in devices):
-                self._vhdx_backend.record_together(None)
-                self._host_validation_at = None
-                break
+    def _inventory_scan_failed(self, message, epoch, background):
+        if epoch != self._inventory_epoch or self._storage_job_active():
+            self._rescan_requested = True
+            return
+        if background:
+            if self._slot_configuration_error:
+                self._show_slot_configuration_error()
+                self._status.setToolTip(self._slot_configuration_error + "\nInventory check failed: " + message)
+            else:
+                self._status.setText("Inventory check failed; keeping the last complete snapshot. " + message)
+        else:
+            self._show_error(message)
+
+    def _inventory_scan_completed(self, result, epoch, background):
+        if epoch != self._inventory_epoch or self._storage_job_active():
+            self._rescan_requested = True
+            return  # Never reconcile a result collected across an operation boundary.
+        devices = list(result.devices) if isinstance(result, InventorySnapshot) else result
+        self._show_devices(devices, background=background)
+        if isinstance(result, InventorySnapshot) and result.production is not None:
+            self._reconcile_polled_production(result.production)
+
+    def _reconcile_polled_production(self, observation):
+        if observation == self._last_production_observation:
+            return
+        previous = self._last_production_observation
+        self._last_production_observation = observation
+        service = self._production_service
+        page = self._backend_tab.production_vhdx
+        data = observation.get('manifest')
+        reasons = [v['reason'] for v in observation.get('observations', {}).values() if v.get('reason')]
+        if previous and data and data == previous.get('manifest') and observation.get('stamps') != previous.get('stamps'):
+            changed = [slot for slot, stamp in observation.get('stamps', {}).items() if stamp != previous.get('stamps', {}).get(slot)]
+            if changed:
+                reasons.append('Production file size/write timestamp changed for slot(s) ' + ', '.join(changed) + '; fresh explicit verification required.')
+        if observation.get('error') or reasons or (data is None and page.snapshot.get('generation')):
+            service.verified_generation = None
+            reason = observation.get('error') or '; '.join(reasons) or 'Production manifest is no longer present.'
+            snapshot = service.snapshot(data, observations=observation.get('observations'), message=reason) if data else dict(page.snapshot, inspection_complete=False, file_observations=None)
+            page.set_snapshot(dict(snapshot, state='NEEDS REVIEW', verified=0, resume_available=False,
+                verification_available=False, message=reason))
+            page.progress.setText('Production evidence changed: ' + reason)
+            self._log('Production inventory change', reason)
+        elif data and not self._production_scan_pending:
+            def file_decisions(values):
+                return {slot: (value.get('owned'), value.get('detached'), value.get('reason'))
+                        for slot, value in (values or {}).items()}
+            if (data == page.snapshot.get('manifest') and page.snapshot.get('inspection_complete')
+                and file_decisions(observation['observations']) == file_decisions(page.snapshot.get('file_observations'))):
+                return
+            # An external manifest/file change needs the existing full host/ownership
+            # reconciler. A lightweight poll never establishes new production proof.
+            service.verified_generation = None
+            self._production_scan_pending = True
+            page.set_snapshot(dict(page.snapshot, state='STALE', verified=0, verification_available=False,
+                resume_available=False, message='Production manifest/file evidence changed; read-only reconciliation pending.'))
+
+    def _show_devices(self, devices: list[StorageDevice], *, background=False) -> None:
+        key = inventory_key(devices)
+        if background and key == self._last_poll_inventory:
+            if self._slot_configuration_error:
+                self._show_slot_configuration_error()
+            else:
+                self._status.setText('Last inventory check: ' + QDateTime.currentDateTime().toString('HH:mm:ss'))
+            return
+        selections = []
+        for table, model in ((self._table, self._model), (self._benchmark_table, self._benchmark_model)):
+            rows = table.selectionModel().selectedRows()
+            selected = model.device_at(rows[0].row()) if rows else None
+            selections.append((table, model, selected.slot if selected else None))
+        from PySide6.QtWidgets import QAbstractScrollArea
+        scrolls = [(area, area.verticalScrollBar().value(), area.horizontalScrollBar().value())
+                   for area in self.findChildren(QAbstractScrollArea)]
+        self.setUpdatesEnabled(False)
+        try:
+            self._apply_inventory(devices, background=background)
+            self._last_poll_inventory = key
+            for table, model, slot in selections:
+                if slot is not None:
+                    for row, device in enumerate(model.devices()):
+                        if device.slot == slot:
+                            table.selectRow(row)
+                            break
+            for area, vertical, horizontal in scrolls:
+                try:
+                    area.verticalScrollBar().setValue(vertical)
+                    area.horizontalScrollBar().setValue(horizontal)
+                except RuntimeError:
+                    pass  # A material topology change may replace a planner page.
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def _apply_inventory(self, devices, *, background=False):
+        changes = []
+        for previous in self._model.devices():
+            if previous.slot is None:
+                continue
+            candidates = [current for current in devices if physical_matches(previous, current)]
+            if not previous.is_connected:
+                if candidates:
+                    changes.append(f'Slot {previous.slot}: USB member reconnected; fresh proofs required')
+                continue
+            if len(candidates) != 1 or safety_key(previous) != safety_key(candidates[0]):
+                detail = 'removed or physical identity became ambiguous' if len(candidates) != 1 else describe_safety_change(previous, candidates[0])
+                changes.append(f'Slot {previous.slot}: {detail}')
+        if changes:
+            self._vhdx_backend.record_together(None)
+            self._host_validation_at = None
+            self._log('Inventory safety change', '; '.join(changes))
         self._connected_devices = devices
+        self._production_scan_pending = self._production_service.manifest.path.exists() and (not background or bool(changes))
         try:
             displayed_devices = self._slot_store.reconcile(devices)
         except SlotStoreError as error:
-            self._model.set_devices(devices)
-            self._benchmark_model.set_devices(devices)
-            self._status.setStyleSheet("color: #b00020;")
-            self._status.setText("Slot configuration could not be loaded.")
-            self._status.setToolTip(str(error))
+            # A rejected reservation must not leave cached slot actions or
+            # production proof active, even if the input carries old slot labels.
+            unassigned = [replace(device, slot=None) for device in devices]
+            self._model.set_devices(unassigned)
+            self._benchmark_model.set_devices(unassigned)
+            self._backend_tab.set_devices(unassigned)
+            self._install_benchmark_buttons()
+            self._refresh_backend_assessments(set(range(1, SLOT_COUNT + 1)))
+            self._slot_configuration_error = str(error)
+            self._show_slot_configuration_error()
             self._log("Slot reconciliation", str(error))
             return
 
+        self._slot_configuration_error = ""
+        self._assign_slot_button.setText("Assign/change slot…")
+        self._status.setStyleSheet("")
+        self._status.setToolTip("")
         self._model.set_devices(displayed_devices)
         self._benchmark_model.set_devices(displayed_devices)
         self._backend_tab.set_devices(displayed_devices)
@@ -421,6 +617,8 @@ class MainWindow(QMainWindow):
             f"{len(devices)} connected USB storage device(s){disconnected_text} "
             f"— updated {updated_at}"
         )
+        if background:
+            self._status.setText('Last inventory check: ' + updated_at + (' — ' + '; '.join(changes) if changes else ''))
         signature = _inventory_signature(displayed_devices)
         if signature != self._last_inventory_signature:
             self._log(
@@ -429,7 +627,10 @@ class MainWindow(QMainWindow):
                 f"{disconnected_count} reserved slot(s) disconnected.",
             )
             self._last_inventory_signature = signature
-            self._rebuild_raid_workspace()
+            if not background or changes:
+                self._rebuild_raid_workspace()
+            else:
+                self._refresh_backend_assessments(self._slot_store.ambiguous_slots(devices))
         else:
             # Free space is intentionally outside the validation fingerprint,
             # but restored/user data must still refresh production readiness.
@@ -438,6 +639,14 @@ class MainWindow(QMainWindow):
             except SlotStoreError:
                 ambiguous = set(range(1, 5))
             self._refresh_backend_assessments(ambiguous)
+
+    def _show_slot_configuration_error(self) -> None:
+        self._assign_slot_button.setText("Review drive connections…")
+        self._status.setStyleSheet("color: #b00020;")
+        self._status.setText(
+            "Slot assignments blocked — select a drive and review its connection. See Logs / Details."
+        )
+        self._status.setToolTip(self._slot_configuration_error)
 
     def _show_error(self, message: str) -> None:
         self._status.setStyleSheet("color: #b00020;")
@@ -451,8 +660,6 @@ class MainWindow(QMainWindow):
 
         change_already_pending = self._device_change_timer.isActive()
         self._rescan_requested = True
-        self._status.setStyleSheet("")
-        self._status.setText("USB hardware change detected…")
         if not change_already_pending:
             self._log(
                 "USB hardware",
@@ -467,7 +674,7 @@ class MainWindow(QMainWindow):
         )
 
     def _assign_selected_slot(self) -> None:
-        if self._storage_job_active():
+        if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
             return
         selected_rows = self._table.selectionModel().selectedRows()
         if not selected_rows:
@@ -475,6 +682,10 @@ class MainWindow(QMainWindow):
 
         device = self._model.device_at(selected_rows[0].row())
         if device is None:
+            return
+
+        if self._slot_configuration_error:
+            self._review_slot_connections()
             return
 
         try:
@@ -489,6 +700,16 @@ class MainWindow(QMainWindow):
             for slot in range(1, SLOT_COUNT + 1)
             if slot == device.slot or slot not in reserved_slots
         )
+        if len(choices) == 1:
+            QMessageBox.information(
+                self,
+                "All logical slots are reserved",
+                "Slots 1–4 are already reserved for saved members. Disconnected members "
+                "keep their numbers. Select the original member's row to review or change "
+                "its assignment; an unassigned drive cannot take over a reserved number.\n\n"
+                f"Saved reservations: {self._slot_store.path}",
+            )
+            return
         current_choice = (
             f"Slot {device.slot}" if device.slot is not None else "Unassigned"
         )
@@ -554,6 +775,104 @@ class MainWindow(QMainWindow):
         self._last_inventory_signature = _inventory_signature(displayed_devices)
         self._rebuild_raid_workspace()
 
+    def _review_slot_connections(self) -> None:
+        if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
+            return
+        try:
+            review = self._slot_store.review_connections(self._connected_devices)
+        except SlotStoreError as error:
+            QMessageBox.warning(
+                self, "Slot assignments blocked",
+                "Existing slot numbers remain reserved.\n\n"
+                + self._slot_configuration_error + "\n\n" + str(error),
+            )
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Review drive connections")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setText("Remember these connections for the same physical USB drives?")
+        dialog.setInformativeText(
+            "USB device ID, PnP ID and serial agree uniquely with the saved members. "
+            "Windows Container ID has changed. Confirm only if these are the same drives.\n\n"
+            + "\n".join(f"Slot {slot}: {device.model}; serial {device.serial_number}"
+                        for slot, device in review.candidates)
+            + "\n\nOnly slot recognition will be updated. Original preparation and production "
+            "approvals remain unchanged and may require review. No USB files are written, "
+            "formatted, attached, detached or deleted."
+        )
+        dialog.setDetailedText("\n\n".join(
+            f"Slot {slot}\nSaved Container ID: {review.assignments[slot]['identity'].get('container_id')}"
+            f"\nCurrent Container ID: {device.container_id}\nUSB ID: {device.usb_device_id}"
+            f"\nPnP ID: {device.pnp_device_id}"
+            for slot, device in review.candidates
+        ))
+        dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        self._connection_review_active = True
+        self._set_storage_controls_busy(True)
+        try:
+            accepted = dialog.exec() == QMessageBox.StandardButton.Yes
+        finally:
+            self._connection_review_active = False
+            dialog.deleteLater()
+        if not accepted or self._closing:
+            self._set_storage_controls_busy(False)
+            if self._closing:
+                QTimer.singleShot(0, self.close)
+            return
+
+        store = self._slot_store
+        detector = self._preparation_service.detector
+
+        def commit(_log):
+            # Fresh read-only inventory AFTER the user confirmation. CAS commits
+            # only the exact state revision presented by the review.
+            devices = list(detector())
+            slots = store.approve_connections(review, devices)
+            return slots, devices
+
+        self._connection_thread = ProductionWorker("slot-connection-review", commit, self)
+        self._connection_thread.completed.connect(self._slot_connections_recorded)
+        self._connection_thread.failed.connect(self._slot_connections_failed)
+        self._connection_thread.finished.connect(self._slot_connections_finished)
+        try:
+            self._connection_thread.start()
+        except Exception as error:
+            self._slot_connections_failed(str(error))
+            self._slot_connections_finished()
+
+    def _slot_connections_recorded(self, result) -> None:
+        slots, devices = result
+        # Revoke successful session authorizations, but retain failed cleanup
+        # receipts and every durable safety block unchanged.
+        for slot in slots:
+            previous = self._vhdx_backend.probe_for_slot(slot)
+            if previous is not None and previous.status == SUPPORTED:
+                self._vhdx_backend.record_probe(replace(
+                    previous, status=UNKNOWN,
+                    explanation="Connection reviewed; fresh capability validation required.",
+                ))
+        self._backend_tab.invalidate_connection_proofs(slots)
+        self._vhdx_backend.record_together(None)
+        self._host_validation_at = None
+        self._last_poll_inventory = None
+        self._show_devices(devices)
+        self._log("Drive connection review", "Explicitly approved logical-slot profiles for "
+                  + ", ".join(f"Slot {slot}" for slot in slots)
+                  + "; original safety evidence retained. No USB write operation performed.")
+
+    def _slot_connections_failed(self, message) -> None:
+        self._log("Drive connection review blocked", message)
+        QMessageBox.warning(self, "Connection review not saved", message)
+
+    def _slot_connections_finished(self) -> None:
+        thread, self._connection_thread = self._connection_thread, None
+        if thread is not None:
+            thread.deleteLater()
+        self._set_storage_controls_busy(False)
+        if self._closing:
+            QTimer.singleShot(0, self.close)
+
     def _install_benchmark_buttons(self) -> None:
         self._benchmark_buttons.clear()
         action_column = self._benchmark_model.benchmark_action_column()
@@ -565,30 +884,37 @@ class MainWindow(QMainWindow):
                 or not device.is_connected
                 or device.slot is None
             ):
+                self._benchmark_table.setIndexWidget(self._benchmark_model.index(row, action_column), None)
                 continue
             label = (
                 f"Benchmark Slot {device.slot}"
                 if device.drive_letters
                 else "No drive letter"
             )
-            button = QPushButton(label)
+            index = self._benchmark_model.index(row, action_column)
+            button = self._benchmark_table.indexWidget(index)
+            if button is None:
+                button = QPushButton(label)
+                button.clicked.connect(lambda _checked=False, source=button: self._start_benchmark(source.property('target')))
+                self._benchmark_table.setIndexWidget(index, button)
+            button.setProperty('target', device)
+            button.setText(label)
             button.setEnabled(bool(device.drive_letters) and not benchmark_running)
             if not device.drive_letters:
                 button.setToolTip(
                     "A mounted filesystem and drive letter are required for a safe benchmark."
                 )
-            button.clicked.connect(
-                lambda _checked=False, selected=device: self._start_benchmark(selected)
-            )
-            self._benchmark_table.setIndexWidget(
-                self._benchmark_model.index(row, action_column), button
-            )
             self._benchmark_buttons.append(button)
 
     def _storage_job_active(self) -> bool:
         return (
             self._host_thread is not None
             or self._host_review_active
+            or self._production_thread is not None
+            or self._cleanup_thread is not None
+            or self._connection_thread is not None
+            or self._connection_review_active
+            or self._production_review_active
             or
             self._benchmark_thread is not None
             or self._vhdx_thread is not None
@@ -598,9 +924,12 @@ class MainWindow(QMainWindow):
         )
 
     def _set_storage_controls_busy(self, busy: bool) -> None:
+        if busy:
+            self._inventory_epoch += 1
         self._benchmarks_tab.set_operation_running(busy)
         self._backend_tab.set_probe_running(busy)
         self._backend_tab.host_preparation.set_busy(busy)
+        self._backend_tab.production_vhdx.set_busy(busy, scanning=self._inventory_blocks_actions())
         self._refresh_button.setEnabled(not busy and self._scan_thread is None)
         self._assign_slot_button.setEnabled(False)
         if self._raid10_workspace is not None:
@@ -608,6 +937,8 @@ class MainWindow(QMainWindow):
         self._install_benchmark_buttons()
         if not busy:
             self._update_slot_button()
+            if self._rescan_requested and not self._storage_job_active():
+                QTimer.singleShot(0, self._poll_inventory)
 
     def _open_raid10_planner(self) -> None:
         if self._raid10_workspace is not None:
@@ -715,9 +1046,6 @@ class MainWindow(QMainWindow):
             assessments,
             self._selected_backend_name,
         )
-        self._backend_tab.set_production_plan(self._vhdx_backend.production_plan(
-            self._saved_raid10_plan, self._model.devices(), ambiguous_slots=ambiguous_slots,
-        ))
         self._refresh_host_preparation()
         return assessments
 
@@ -728,6 +1056,7 @@ class MainWindow(QMainWindow):
         diagnostics = {}
         health_diagnostics = {}
         recordable = set()
+        connection_slots = set()
         for slot in range(1, 5):
             status, detail = self._preparation_service.status(slot, devices)
             displayed = [item for item in self._model.devices() if item.slot == slot]
@@ -743,6 +1072,13 @@ class MainWindow(QMainWindow):
                 description = f"Slot {slot} identity reconciliation unavailable: {error}; preparation BLOCKED."
                 health_description = f"Slot {slot}: no proven current health association: {error}. Preparation BLOCKED."
             diagnostics[slot] = description
+            if status == "BLOCKED":
+                try:
+                    self._preparation_service.review_connection(slot, devices)
+                    connection_slots.add(slot)
+                    diagnostics[slot] += "\n\nAn approved NTFS connection can be reviewed using 'Review NTFS host connection'. No identity is changed by this scan."
+                except Exception as error:
+                    diagnostics[slot] += f"\n\nNTFS connection review unavailable: {error}"
             if self._identity_diagnostic_signatures.get(slot) != description:
                 self._log("Host identity reconciliation", description)
                 self._identity_diagnostic_signatures[slot] = description
@@ -752,6 +1088,8 @@ class MainWindow(QMainWindow):
                 self._health_diagnostic_signatures[slot] = health_description
         count = sum(row[1] == "PREPARED" for row in rows.values())
         plan = self._vhdx_backend.production_plan(self._saved_raid10_plan, self._model.devices())
+        plan = with_preparation_readiness(plan, {slot: (status, detail) for slot, (_device, status, detail) in rows.items()})
+        self._backend_tab.set_production_plan(plan)
         proven = count == 4 and any(check.name == "Four-member VHDX validation" and check.status == "READY" for check in plan.checks)
         validation = f"READY — {self._host_validation_at}" if proven and self._host_validation_at else "REVALIDATION REQUIRED"
         sizing = "Production sizing: pre-format / incomplete preparation"
@@ -762,16 +1100,166 @@ class MainWindow(QMainWindow):
             sizing = f"POST-FORMAT PRODUCTION ESTIMATE: {gib(estimate.logical_bytes)} / member (recalculated); free-space readiness: {space}"
         page.set_state(rows, f"{count}/4 PREPARED — {count}/4 valid NTFS hosts / identities revalidated\n{sizing}\nFour-member 8 GiB validation: {validation}")
         page.set_identity_diagnostics(diagnostics, recordable)
+        page.set_connection_reviews(connection_slots)
         page.set_health_diagnostics(health_diagnostics)
         page.set_busy(self._storage_job_active())
-        page.set_scanning(self._scan_thread is not None)
+        page.set_scanning(self._inventory_blocks_actions())
+        production_page = self._backend_tab.production_vhdx
+        self._production_service.preparation = self._preparation_service
+        hosts_ready = self._production_service.observe(devices)
+        eligible, reason = self._production_service.gate(devices)
+        production_page.set_prerequisites(eligible, reason, hosts_ready=hosts_ready)
+        if production_page.snapshot.get("verified") and not self._production_service.verified_generation:
+            production_page.set_snapshot(dict(production_page.snapshot, state="STALE", verified=0,
+                message="Production verification invalidated by changed host/safety evidence; explicit re-verification required."))
+        if self._production_service.manifest.path.exists() and production_page.snapshot["state"] == "NOT CREATED":
+            production_page.set_snapshot(dict(state="NEEDS REVIEW", created=0, verified=0, detached=0,
+                message="Production manifest found; read-only host/file inspection pending. No automatic attachment."))
+        production_page.set_busy(self._storage_job_active(), scanning=self._inventory_blocks_actions())
+        preview = production_page.render_preview(plan.preview)
+        self._backend_tab.production_readiness.commands.setPlainText(preview)
+        if self._selected_backend_name == self._vhdx_backend.name:
+            self._backend_tab.preview.setPlainText(preview)
+
+    def _start_production_worker(self, operation, function):
+        page = self._backend_tab.production_vhdx
+        if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
+            page.progress.setText("Production action not started: another operation/scan is active; concurrent request rejected.")
+            return
+        page.working(operation)
+        def execute(log):
+            result = function(log)
+            if operation in {"create", "resume", "verify"}:
+                return self._production_service.inspect(log)
+            return result
+        thread = ProductionWorker(operation, execute, self,
+            status_provider=self._production_service.manifest.load if operation in {"create", "resume", "verify"} else None)
+        self._production_thread = thread
+        thread.progress.connect(self._production_progress)
+        thread.completed.connect(self._production_completed)
+        thread.failed.connect(self._production_failed)
+        thread.finished.connect(self._production_finished)
+        self._set_storage_controls_busy(True)
+        try:
+            thread.start()
+        except Exception as error:
+            self._production_thread = None
+            thread.deleteLater()
+            self._production_failed(str(error))
+            self._set_storage_controls_busy(False)
+
+    def _review_production_creation(self):
+        self._start_production_worker("review", self._production_service.review)
+
+    def _review_production_resume(self):
+        self._start_production_worker("review_resume", self._production_service.review_resume)
+
+    def _inspect_production_files(self):
+        self._start_production_worker("inspect", self._production_service.inspect)
+
+    def _maybe_inspect_production(self):
+        if (self._production_scan_pending and not self._storage_job_active()
+            and self._scan_thread is None and not self._closing):
+            self._production_scan_pending = False
+            self._inspect_production_files()
+
+    def _production_progress(self, message):
+        snapshot = None
+        if isinstance(message, dict):
+            snapshot, message = message.get("manifest"), message["message"]
+        self._backend_tab.production_vhdx.progress.setText(message)
+        self._log("Production VHDX files", message)
+        if snapshot is not None:
+            self._backend_tab.production_vhdx.set_snapshot(self._production_snapshot(snapshot))
+
+    def _production_snapshot(self, data):
+        return self._production_service.snapshot(data)
+
+    def _production_completed(self, result):
+        operation = self._production_thread.operation
+        if operation in {"review", "review_resume"}:
+            self._pending_production_review = result
+            return
+        snapshot = result
+        self._backend_tab.production_vhdx.set_snapshot(snapshot)
+        self._production_progress(snapshot.get("message", "Production file operation completed."))
+
+    def _production_failed(self, message):
+        self._production_progress("FAILED / NEEDS REVIEW: " + message)
+        self._production_scan_pending = True
+        try:
+            data = self._production_service.manifest.load()
+            if data:
+                self._backend_tab.production_vhdx.set_snapshot(self._production_snapshot(data))
+        except Exception as error:
+            self._backend_tab.production_vhdx.set_snapshot(dict(state="NEEDS REVIEW", created=0, verified=0, detached=0, message=str(error)))
+
+    def _production_finished(self):
+        thread = self._production_thread
+        self._production_thread = None
+        operation = thread.operation
+        thread.deleteLater()
+        review, self._pending_production_review = self._pending_production_review, None
+        if review is not None and not self._closing:
+            self._production_review_active = True
+            self._set_storage_controls_busy(True)
+            QTimer.singleShot(0, lambda: self._confirm_production_creation(review))
+            return
+        self._set_storage_controls_busy(self._storage_job_active())
+        self._refresh_host_preparation()
+        if self._closing:
+            QTimer.singleShot(0, self.close)
+        elif operation != "inspect" or self._rescan_requested:
+            self.refresh_devices()
+
+    def _confirm_production_creation(self, review):
+        dialog = ProductionConfirmationDialog(review, self)
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            confirmation = dialog.confirmation() if accepted else None
+        finally:
+            dialog.deleteLater()
+            self._production_review_active = False
+        if confirmation is not None and not self._closing:
+            from usb_array_manager.services.production_vhdx import ProductionResumeConfirmation
+            resume = isinstance(confirmation, ProductionResumeConfirmation)
+            action = self._production_service.resume if resume else self._production_service.create
+            self._start_production_worker("resume" if resume else "create", lambda log: action(confirmation, log))
+        else:
+            self._backend_tab.production_vhdx.progress.setText("Production file creation cancelled; no production files were created.")
+            self._set_storage_controls_busy(False)
+            if self._rescan_requested:
+                self.refresh_devices()
+
+    def _review_production_verification(self):
+        page = self._backend_tab.production_vhdx
+        if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
+            page.progress.setText("Verification not started: another operation or scan is active.")
+            return
+        generation = page.snapshot.get("generation")
+        if not page.snapshot.get("verification_available", page.snapshot["state"] in {"READY", "STALE"}) or not generation:
+            page.progress.setText("A complete owned production manifest must pass read-only inspection first.")
+            return
+        self._production_review_active = True
+        self._set_storage_controls_busy(True)
+        dialog = ProductionConfirmationDialog(page.details.toPlainText(), self, verification=True)
+        try:
+            phrase = dialog.phrase.text() if dialog.exec() == QDialog.DialogCode.Accepted else ""
+        finally:
+            dialog.deleteLater()
+            self._production_review_active = False
+        if phrase and not self._closing:
+            self._start_production_worker("verify", lambda log: self._production_service.verify_existing(phrase, generation, log))
+        else:
+            page.progress.setText("Production verification cancelled; no attachment started.")
+            self._set_storage_controls_busy(False)
 
     def _host_action_allowed(self, slot=None, *, allow_review=False) -> bool:
         reason = None
         page = self._backend_tab.host_preparation
         if self._storage_job_active() or (page._active_action and not allow_review):
             reason = "Another storage operation is already running; duplicate/concurrent action rejected."
-        elif self._scan_thread is not None:
+        elif self._inventory_blocks_actions():
             reason = "Inventory is refreshing. Wait for the scan to finish; no action was started."
         elif slot is not None and slot not in range(1, 5):
             reason = "Select one logical member before starting an action."
@@ -809,7 +1297,11 @@ class MainWindow(QMainWindow):
         self._finish_host_validation_ui()
 
     def _host_validation_completed(self, result):
-        self._backend_tab.host_preparation.progress.setText(f"Four-member validation finished: {result.status}. Review cleanup results.")
+        # This signal also carries the original worker result when the earlier
+        # completion handler could not durably save it. Do not echo stale READY.
+        blocked = self._together_cleanup_blocker or self._probe_cleanup_gate.block_reason()
+        status = "BLOCKED — cleanup outcome unresolved" if blocked else result.status
+        self._backend_tab.host_preparation.progress.setText(f"Four-member validation finished: {status}. Review cleanup results.")
 
     def _host_validation_failed(self, message):
         self._backend_tab.host_preparation.progress.setText("Four-member validation failed: " + message)
@@ -863,19 +1355,52 @@ class MainWindow(QMainWindow):
             return
         self._launch_host_worker(slot, identity_only=True)
 
-    def _launch_host_worker(self, slot, confirmation=None, *, identity_only=False) -> None:
+    def _review_host_connection(self, slot: int) -> None:
+        if not self._host_action_allowed(slot):
+            return
+        try:
+            review = self._preparation_service.review_connection(slot, self._connected_devices)
+        except Exception as error:
+            QMessageBox.warning(self, "NTFS connection review unavailable", str(error))
+            return
+        page = self._backend_tab.host_preparation
+        if not page.begin_action("connection", slot):
+            return
+        self._host_review_active = True
+        self._set_storage_controls_busy(True)
+        dialog = HostConnectionDialog(review, self)
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            phrase = dialog.phrase.text() if accepted else ""
+        finally:
+            dialog.deleteLater()
+            self._host_review_active = False
+            page.end_action()
+        if not accepted or self._closing:
+            self._set_storage_controls_busy(False)
+            page.progress.setText(f"Slot {slot}: connection review cancelled; saved proof unchanged.")
+            if self._rescan_requested:
+                self.refresh_devices()
+            return
+        self._launch_host_worker(slot, connection_review=review, connection_phrase=phrase)
+        if self._host_thread is None:
+            self._set_storage_controls_busy(self._storage_job_active())
+
+    def _launch_host_worker(self, slot, confirmation=None, *, identity_only=False,
+                            connection_review=None, connection_phrase="") -> None:
         if not self._host_action_allowed(slot, allow_review=confirmation is not None):
             return
         page = self._backend_tab.host_preparation
-        action_name = "identity" if identity_only else "prepare" if confirmation else "recheck"
+        action_name = "connection" if connection_review else "identity" if identity_only else "prepare" if confirmation else "recheck"
         if page._active_action != "prepare" or not confirmation:
             if not page.begin_action(action_name, slot):
                 return
         self._vhdx_backend.record_together(None)
         self._host_validation_at = None
-        action = "explicit physical identity proof recording" if identity_only else "confirmed preparation" if confirmation else "read-only recheck"
+        action = "confirmed NTFS connection recheck" if connection_review else "explicit physical identity proof recording" if identity_only else "confirmed preparation" if confirmation else "read-only recheck"
         self._log("Host preparation", f"Slot {slot}: {action}; previous four-member validation invalidated.")
-        self._host_thread = HostPreparationThread(self._preparation_service, slot, confirmation, self, identity_only=identity_only)
+        self._host_thread = HostPreparationThread(self._preparation_service, slot, confirmation, self, identity_only=identity_only,
+                                                   connection_review=connection_review, connection_phrase=connection_phrase)
         self._host_thread.progress.connect(self._host_progress)
         self._host_thread.completed.connect(self._host_completed)
         self._host_thread.failed.connect(self._host_failed)
@@ -907,7 +1432,7 @@ class MainWindow(QMainWindow):
         current.append(target)
         self._show_devices(current)
         self._refresh_backend_assessments(set())
-        action = ("Identity recording" if self._host_thread.identity_only else "Host preparation" if self._host_thread.confirmation else "Read-only recheck") if self._host_thread else "Host action"
+        action = ("NTFS connection recheck" if self._host_thread.connection_review else "Identity recording" if self._host_thread.identity_only else "Host preparation" if self._host_thread.confirmation else "Read-only recheck") if self._host_thread else "Host action"
         self._host_progress(f"Slot {target.slot}: {action} completed successfully. Review current status; no other member was started.")
         self._log("Host preparation", "Readiness and production sizing recalculated from current host measurements; fresh four-member validation required.")
 
@@ -935,6 +1460,8 @@ class MainWindow(QMainWindow):
 
     def _start_vhdx_probe(self, slot: int, performance: bool = False) -> None:
         if self._storage_job_active():
+            return
+        if self._probe_cleanup_blocked():
             return
         if self._together_cleanup_blocker:
             QMessageBox.warning(self, "VHDX cleanup required", self._together_cleanup_blocker)
@@ -980,7 +1507,14 @@ class MainWindow(QMainWindow):
             return
         self._launch_vhdx_thread(device, performance)
 
-    def _launch_vhdx_thread(self, device: StorageDevice, performance: bool) -> None:
+    def _launch_vhdx_thread(self, device: StorageDevice, performance: bool) -> bool:
+        try:
+            self._active_probe_receipt = self._probe_cleanup_gate.begin(device, performance)
+        except Exception as error:
+            self._log("VHDX cleanup authorization", str(error))
+            QMessageBox.warning(self, "VHDX probe blocked", str(error))
+            self._update_cleanup_ui()
+            return False
         action = "performance test" if performance else "capability probe"
         self._selected_backend_name = self._vhdx_backend.name
         self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
@@ -994,8 +1528,18 @@ class MainWindow(QMainWindow):
         self._set_storage_controls_busy(True)
         self._log("VHDX probe", f"Started Slot {device.slot} {action}; VHDX size 8 GiB (expandable).")
         self._vhdx_thread.start()
+        return True
 
     def _vhdx_probe_finished(self, result: VhdxProbeResult) -> None:
+        try:
+            self._probe_cleanup_gate.complete(self._active_probe_receipt, result)
+        except ProbeCleanupBlocked as error:
+            self._log("VHDX cleanup persistence", str(error))
+            QMessageBox.warning(self, "VHDX cleanup state blocked", str(error))
+            if self._vhdx_batch is not None:
+                self._vhdx_batch.stop_reason = "Cleanup outcome could not be persisted; batch stopped."
+        self._active_probe_receipt = None
+        self._update_cleanup_ui()
         state = self._vhdx_batch
         if state is not None:
             self._record_vhdx_batch_run(result)
@@ -1042,6 +1586,9 @@ class MainWindow(QMainWindow):
             )
 
     def _vhdx_probe_failed(self, message: str) -> None:
+        # Keep the durable RUNNING receipt: no cleanup result was proven.
+        self._active_probe_receipt = None
+        self._update_cleanup_ui()
         self._log("VHDX probe error", message)
         state = self._vhdx_batch
         if state is not None:
@@ -1107,6 +1654,7 @@ class MainWindow(QMainWindow):
         )
 
     def _four_vhdx_devices(self, *, performance: bool = False) -> tuple[StorageDevice, ...]:
+        self._probe_cleanup_gate.require_clear()
         if self._together_cleanup_blocker:
             raise ValueError(self._together_cleanup_blocker)
         for slot in range(1, SLOT_COUNT + 1):
@@ -1114,10 +1662,10 @@ class MainWindow(QMainWindow):
             if previous is not None and (
                 previous.leftover_path
                 or previous.cleanup_status.upper().startswith("FAILED")
-            ):
+            ) and not self._probe_cleanup_gate.reconciled(previous):
                 message = (
                     f"Slot {slot} has an unresolved cleanup failure. Resolve it and "
-                    "restart the application before starting another VHDX batch. "
+                    "use read-only Recheck cleanup before starting another VHDX batch. "
                     + (f"Leftover: {previous.leftover_path}" if previous.leftover_path else previous.cleanup_status)
                 )
                 raise ValueError(message)
@@ -1212,9 +1760,21 @@ class MainWindow(QMainWindow):
         warning.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if warning.exec() != QMessageBox.StandardButton.Yes:
             return
+        if self._probe_cleanup_blocked():
+            return
+        try:
+            tokens = self._probe_cleanup_gate.begin_together(devices)
+        except Exception as error:
+            self._log("Four-member cleanup authorization", str(error))
+            QMessageBox.warning(self, "Four-member validation blocked", str(error))
+            self._update_cleanup_ui()
+            return
+        self._active_together_receipts = tokens
         self._selected_backend_name = self._vhdx_backend.name
         self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
         self._together_thread = VhdxTogetherThread(devices, self)
+        gate = self._probe_cleanup_gate
+        self._together_thread.receipt_callback = lambda member: gate.update_together(tokens, member)
         self._together_thread.saved_plan = self._saved_raid10_plan
         self._together_thread.validation_finished.connect(self._vhdx_together_result)
         self._together_thread.validation_failed.connect(self._vhdx_together_failed)
@@ -1224,11 +1784,22 @@ class MainWindow(QMainWindow):
         self._backend_tab.show_together_started()
         self._backend_tab.batch_cancel_button.setVisible(False)
         self._set_storage_controls_busy(True)
-        self._together_thread.start()
+        try:
+            self._together_thread.start()
+        except Exception as error:
+            self._vhdx_together_failed(str(error))
+            self._vhdx_together_finished()
 
     def _vhdx_together_result(self, result: VhdxTogetherResult) -> None:
         devices = self._together_thread.devices if self._together_thread is not None else ()
         plan = getattr(self._together_thread, "saved_plan", None)
+        try:
+            self._probe_cleanup_gate.complete_together(self._active_together_receipts, result)
+        except Exception as error:
+            # Never publish READY before the cleanup outcome is durably saved.
+            self._together_cleanup_blocker = f"Four-member cleanup outcome could not be saved: {error}"
+            self._log("Four-member cleanup persistence", self._together_cleanup_blocker)
+            result = replace(result, status="FAILED", explanation=self._together_cleanup_blocker)
         self._vhdx_backend.record_together(result, devices, plan)
         try:
             self._preparation_service.record_validation(list(devices), result)
@@ -1252,10 +1823,11 @@ class MainWindow(QMainWindow):
         ]
         if problems:
             self._together_cleanup_blocker = (
-                "Resolve these cleanup failures and restart the application before further VHDX tests:\n"
+                "Resolve these cleanup failures, then use read-only Recheck cleanup before further VHDX tests. Restart does not clear the block:\n"
                 + "\n".join(problems)
             )
             QMessageBox.critical(self, "VHDX cleanup required", self._together_cleanup_blocker)
+        self._update_cleanup_ui()
 
     def _vhdx_together_failed(self, message: str) -> None:
         self._vhdx_backend.record_together(None)
@@ -1265,11 +1837,12 @@ class MainWindow(QMainWindow):
             ambiguous = set()
         self._refresh_backend_assessments(ambiguous)
         self._together_cleanup_blocker = (
-            "Unexpected validation error; review cleanup in Logs / Details before restarting: " + message
+            "Unexpected validation error; cleanup remains blocked across restart. Review Logs / Details: " + message
         )
         self._log("Four-member validation error", self._together_cleanup_blocker)
         self._backend_tab.set_probe_batch_summary(["FAILED: " + self._together_cleanup_blocker])
         QMessageBox.warning(self, "Four-member validation failed", self._together_cleanup_blocker)
+        self._update_cleanup_ui()
 
     def _vhdx_together_finished(self) -> None:
         if self._together_thread is not None:
@@ -1323,7 +1896,135 @@ class MainWindow(QMainWindow):
             f"{action} Slot {slot} ({state.device_index + 1} of {len(state.devices)}) "
             f"— run {state.run_index + 1} of {state.runs}"
         )
-        self._launch_vhdx_thread(device, state.performance)
+        if not self._launch_vhdx_thread(expected, state.performance):
+            state.stop_reason = "Unresolved cleanup blocks this batch."
+            self._finish_vhdx_batch()
+
+    def _update_cleanup_ui(self):
+        # Reconciliation may hold the state lock while Windows is inspected.
+        # Keep its cached blocker visible until the worker has fully finished.
+        if self._cleanup_thread is not None:
+            return
+        reason = "\n".join(filter(None, (
+            self._probe_cleanup_gate.block_reason(), self._together_cleanup_blocker,
+        )))
+        self._cleanup_ui_reason = reason
+        self._backend_tab.set_cleanup_blocker(reason)
+        self._backend_tab.cleanup_recheck_button.setVisible(bool(reason))
+        self._backend_tab.cleanup_recheck_button.setToolTip(reason)
+        if reason:
+            self._log("Temporary VHDX cleanup block", reason)
+            self._backend_tab.set_batch_progress("Temporary probes blocked by unresolved cleanup. Recheck cleanup is read-only.")
+
+    def _probe_cleanup_blocked(self):
+        reason = self._probe_cleanup_gate.block_reason()
+        if reason:
+            self._update_cleanup_ui()
+            QMessageBox.warning(self, "VHDX cleanup unresolved", reason)
+        return bool(reason)
+
+    def _recheck_probe_cleanup(self):
+        page = self._backend_tab
+        if self._cleanup_thread is not None:
+            self._log("Cleanup reconciliation", "A cleanup check is already running; duplicate request ignored.")
+            return
+        if self._storage_job_active() or self._closing:
+            page.set_cleanup_recheck_status(
+                "Cleanup check not started: another operation is active or the application is closing.",
+                "Wait for the active operation to finish, then use Recheck cleanup again.",
+            )
+            return
+        # Existing generic background worker; the function performs only reads
+        # of storage and an atomic update of the existing application state.
+        def reconcile(report):
+            report("Checking saved cleanup evidence and current storage observations…")
+            try:
+                return self._probe_cleanup_gate.reconcile(progress=report)
+            except Exception as error:
+                details = getattr(error, "details", "")
+                if details and str(details) not in str(error):
+                    raise RuntimeError(f"{error}\n\n{details}") from error
+                raise
+
+        self._cleanup_recheck_outcome = None
+        thread = ProductionWorker("cleanup-recheck", reconcile, self)
+        self._cleanup_thread = thread
+        thread.progress.connect(self._cleanup_recheck_progress)
+        thread.completed.connect(self._cleanup_rechecked)
+        thread.failed.connect(self._cleanup_recheck_failed)
+        thread.finished.connect(self._cleanup_recheck_finished)
+        self._set_storage_controls_busy(True)
+        page.set_cleanup_recheck_status(
+            "Checking cleanup… You can continue browsing the other tabs.",
+            "This check reads storage evidence. It does not detach, delete, format or repair storage. "
+            "The saved cleanup block remains in place unless absence is proven.",
+            running=True,
+        )
+        page.set_batch_progress("Read-only cleanup check running…")
+        try:
+            thread.start()
+        except Exception as error:
+            log_exception("Cleanup reconciliation", "Could not start the read-only cleanup worker.", error)
+            self._cleanup_recheck_outcome = ("failed", f"Cleanup check could not start: {error}")
+            self._cleanup_recheck_finished()
+
+    def _cleanup_recheck_progress(self, progress):
+        if self._cleanup_thread is not None:
+            message = progress.get("message", "") if isinstance(progress, dict) else str(progress)
+            self._backend_tab.cleanup_recheck_status.setText(message)
+
+    def _cleanup_rechecked(self, message):
+        if self._cleanup_thread is not None:
+            self._cleanup_recheck_outcome = ("completed", str(message))
+            return
+        # A legacy in-memory failure without a durable operation receipt cannot
+        # be cleared merely because another operation's journal is clean.
+        if self._active_together_receipts and not self._probe_cleanup_gate.block_reason():
+            self._together_cleanup_blocker = ""
+            self._active_together_receipts = None
+        self._update_cleanup_ui()
+        remaining = self._cleanup_ui_reason
+        self._backend_tab.set_cleanup_recheck_status(
+            "Cleanup check finished; unresolved evidence still blocks further probes."
+            if remaining else "Cleanup check finished. The saved cleanup block is clear.",
+            str(message) + ("\n\nRemaining evidence to resolve:\n" + remaining if remaining else ""),
+        )
+        self._backend_tab.set_batch_progress(message)
+        self._log("Cleanup reconciliation", message)
+
+    def _cleanup_recheck_failed(self, message):
+        if self._cleanup_thread is not None:
+            self._cleanup_recheck_outcome = ("failed", str(message))
+            return
+        self._update_cleanup_ui()
+        details = str(message)
+        if self._cleanup_ui_reason:
+            details += "\n\nSaved cleanup evidence:\n" + self._cleanup_ui_reason
+        details += (
+            "\n\nNext step: review the reported evidence and Logs / Details. "
+            "If the original identity cannot be proven, the artifact needs an exact ownership review "
+            "before a separate recovery action. Repeating the check with unchanged evidence will keep the block. "
+            "This read-only check does not detach or delete files."
+        )
+        self._backend_tab.set_cleanup_recheck_status(
+            "Cleanup could not be verified. The safety block remains in place.", details,
+        )
+        self._backend_tab.set_batch_progress("Cleanup check finished — unresolved; see Read-only cleanup check.")
+        self._log("Cleanup remains unresolved", message)
+
+    def _cleanup_recheck_finished(self):
+        thread, self._cleanup_thread = self._cleanup_thread, None
+        if thread is None:
+            return
+        outcome, self._cleanup_recheck_outcome = self._cleanup_recheck_outcome, None
+        thread.deleteLater()
+        if outcome and outcome[0] == "completed":
+            self._cleanup_rechecked(outcome[1])
+        else:
+            self._cleanup_recheck_failed(outcome[1] if outcome else "Cleanup worker ended without a verified result.")
+        self._set_storage_controls_busy(self._storage_job_active())
+        if self._closing:
+            QTimer.singleShot(0, self.close)
 
     def _record_vhdx_batch_run(self, result: VhdxProbeResult) -> None:
         state = self._vhdx_batch
@@ -1483,6 +2184,7 @@ class MainWindow(QMainWindow):
             self._benchmark_settings,
             include_random_4k,
             self,
+            device=device,
         )
         self._benchmark_thread.progress_changed.connect(self._show_benchmark_progress)
         self._benchmark_thread.benchmark_succeeded.connect(
@@ -1627,7 +2329,7 @@ class MainWindow(QMainWindow):
             return
         root = Path(f"{device.drive_letters[0]}\\")
         try:
-            device = self._batch_device(device)
+            self._batch_device(device)
             check_benchmark_target(root, self._benchmark_settings)
         except (BenchmarkSafetyError, ValueError, SlotStoreError) as error:
             self._fail_current_benchmark_batch_slot(str(error))
@@ -1819,14 +2521,20 @@ class MainWindow(QMainWindow):
     def _scan_finished(self) -> None:
         thread = self._scan_thread
         self._scan_thread = None
-        self._backend_tab.host_preparation.set_scanning(False)
+        background = self._scan_background
+        self._scan_background = False
+        if not background:
+            self._backend_tab.host_preparation.set_scanning(False)
+            self._backend_tab.production_vhdx.set_busy(self._storage_job_active(), scanning=False)
         self._refresh_button.setEnabled(not self._storage_job_active())
         if thread is not None:
             thread.deleteLater()
         if self._closing:
             QTimer.singleShot(0, self.close)
         elif self._rescan_requested:
-            QTimer.singleShot(0, self.refresh_devices)
+            QTimer.singleShot(0, self._poll_inventory)
+        else:
+            self._maybe_inspect_production()
 
     def _remove_native_event_filter(self) -> None:
         if not self._native_filter_installed:
@@ -1838,6 +2546,7 @@ class MainWindow(QMainWindow):
         self._native_filter_installed = False
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        log_event("Application", f"Close requested; active storage worker={self._storage_job_active()}")
         scan_running = self._scan_thread is not None and self._scan_thread.isRunning()
         if scan_running or self._storage_job_active():
             self._closing = True
@@ -1854,10 +2563,16 @@ class MainWindow(QMainWindow):
                 self._vhdx_thread.cancel()
             if self._together_thread is not None:
                 self._together_thread.cancel()
-            self._status.setText("Waiting for host preparation to finish safely…" if self._host_thread else "Finishing safely and deleting temporary files…")
-            self._benchmarks_tab.status.setText(
-                "Finishing safely and deleting temporary files…"
-            )
+            if self._cleanup_thread is not None:
+                self._status.setText("Waiting for the read-only cleanup check to finish…")
+                self._benchmarks_tab.status.setText("Read-only cleanup inspection is finishing; no files are being deleted.")
+            elif self._connection_thread is not None or self._connection_review_active:
+                self._status.setText("Waiting for drive connection review to finish…")
+            else:
+                self._status.setText("Waiting for production verification/detach; persistent files will be retained…" if self._production_thread else "Waiting for host preparation to finish safely…" if self._host_thread else "Finishing safely and deleting temporary files…")
+                self._benchmarks_tab.status.setText(
+                    "Finishing safely and deleting temporary files…"
+                )
             event.ignore()
             return
         self._remove_native_event_filter()

@@ -10,7 +10,7 @@ class ProductionReadinessTab(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.status = QLabel("Production deployment: BLOCKED")
+        self.status = QLabel("Production prerequisites: BLOCKED — Production deployment: PREVIEW ONLY")
         self.details = QTextBrowser()
         self.details.setOpenExternalLinks(False)
         self.commands = QPlainTextEdit()
@@ -25,7 +25,8 @@ class ProductionReadinessTab(QWidget):
         layout.addWidget(self.tabs, 1)
 
     def set_plan(self, plan: ProductionPlan) -> None:
-        self.status.setText(f"Production deployment: {plan.status} — PREVIEW ONLY")
+        prerequisite_state = "BLOCKED" if any(c.status == "BLOCKED" for c in plan.checks) else "READY"
+        self.status.setText(f"Production prerequisites: {prerequisite_state} — Production deployment: PREVIEW ONLY")
         color = "#b00020" if plan.status == "BLOCKED" else "#9a6700" if plan.status == "WARNING" else "#137333"
         self.status.setStyleSheet(f"color: {color}; font-weight: 700;")
         sections = ["<h3>Production readiness</h3><table cellpadding='4' width='100%'>"]

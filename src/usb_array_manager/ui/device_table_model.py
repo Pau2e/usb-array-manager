@@ -43,7 +43,9 @@ class DeviceTableModel(QAbstractTableModel):
     _COLUMNS = (
         _Column(
             "Slot",
-            lambda device: f"Slot {device.slot}" if device.slot is not None else "Unassigned",
+            lambda device: (
+                f"Slot {device.slot}" if device.slot is not None else "Unassigned"
+            ),
         ),
         _Column("Model", lambda device: _text(device.model)),
         _Column("Serial number", lambda device: _text(device.serial_number)),
@@ -131,8 +133,7 @@ class DeviceTableModel(QAbstractTableModel):
         return str(section + 1)
 
     def set_devices(self, devices: list[StorageDevice]) -> None:
-        self.beginResetModel()
-        self._devices = sorted(
+        updated = sorted(
             devices,
             key=lambda device: (
                 device.slot is None,
@@ -141,11 +142,23 @@ class DeviceTableModel(QAbstractTableModel):
                 device.model or "",
             ),
         )
-        self.endResetModel()
+        keys = lambda rows: [
+            (d.slot, None if d.slot is not None else (d.pnp_device_id, d.device_path))
+            for d in rows
+        ]
+        if keys(updated) == keys(self._devices):
+            previous, self._devices = self._devices, updated
+            for row, (old, new) in enumerate(zip(previous, updated)):
+                if old != new:
+                    self.dataChanged.emit(
+                        self.index(row, 0), self.index(row, self.columnCount() - 1)
+                    )
+        else:
+            self.beginResetModel()
+            self._devices = updated
+            self.endResetModel()
 
-    def set_benchmark_results(
-        self, results: dict[int, BenchmarkResult]
-    ) -> None:
+    def set_benchmark_results(self, results: dict[int, BenchmarkResult]) -> None:
         self.beginResetModel()
         self._benchmark_results = dict(results)
         self.endResetModel()
@@ -231,8 +244,7 @@ class _FocusedDeviceTableModel(QAbstractTableModel):
         return str(section + 1)
 
     def set_devices(self, devices: list[StorageDevice]) -> None:
-        self.beginResetModel()
-        self._devices = sorted(
+        updated = sorted(
             devices,
             key=lambda device: (
                 device.slot is None,
@@ -241,11 +253,23 @@ class _FocusedDeviceTableModel(QAbstractTableModel):
                 device.model or "",
             ),
         )
-        self.endResetModel()
+        keys = lambda rows: [
+            (d.slot, None if d.slot is not None else (d.pnp_device_id, d.device_path))
+            for d in rows
+        ]
+        if keys(updated) == keys(self._devices):
+            previous, self._devices = self._devices, updated
+            for row, (old, new) in enumerate(zip(previous, updated)):
+                if old != new:
+                    self.dataChanged.emit(
+                        self.index(row, 0), self.index(row, self.columnCount() - 1)
+                    )
+        else:
+            self.beginResetModel()
+            self._devices = updated
+            self.endResetModel()
 
-    def set_benchmark_results(
-        self, results: dict[int, BenchmarkResult]
-    ) -> None:
+    def set_benchmark_results(self, results: dict[int, BenchmarkResult]) -> None:
         self.beginResetModel()
         self._benchmark_results = dict(results)
         self.endResetModel()

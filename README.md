@@ -3,7 +3,115 @@
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.
 
-## Version 0.8.0 — Confirmed USB host preparation
+## Version 0.8.1 — Production VHDX files
+
+**Temporary cleanup fix (2026-11-06):** temporary probes now use the stable
+VHDX VirtualDiskId consistently in native and PowerShell checks. Performance
+preparation starts only after the original attachment receipt is confirmed,
+so a preparation failure retains the evidence needed for exact cleanup.
+Recheck remains read-only, shows progress and persistent evidence inline, and
+refreshes old results when a different cleanup record becomes blocked.
+The known Slot 1 legacy record was recovered at 08:09 Bangkok time on 2026-11-06.
+Two original NTFS file-record checks, two empty native loopback enumerations and
+consistent inventories of eight physical disks established absence. The cleanup
+journal now has 37 resolved records. The initial fix passed 809 tests and the
+recovery passed 116 focused tests.
+
+**Background inventory (2026-10-17 fix):** the periodic timer and USB notifications
+now collect complete inventory/file observations quietly in the background. Normal
+actions stay available during polling and perform their own fresh execution checks.
+Identical results, including reordered enumeration, update only **Last inventory
+check: HH:mm:ss**. They do not reset models, rebuild pages, change selection/buttons,
+start a foreground production inspection, or invalidate any preparation/proof state.
+Changed rows update in place; logical-slot selection, workflow tabs and scrolling
+are retained. Explicit manual Refresh retains its visible scan behavior.
+
+Material member/volume/filesystem/health changes are reported once and invalidate
+the dependent host/probe evidence. Missing/changed production files or unexpected
+attachments invalidate production verification without clearing the temporary probe.
+Read-only file size/write-time monitoring supplements the existing ownership checks;
+it never authorizes ownership or CanPool. Poll results collected during/across an
+operation are discarded and recollected afterward. Background monitoring never
+attaches, detaches, repairs or modifies production files or their manifest.
+
+Open **Backend / Deployment → Production VHDX files**. This stage creates four
+persistent, equal-sized, dynamically expanding raw VHDXs, verifies their exact
+identities and simultaneous CanPool eligibility, then detaches them while keeping
+the files. Storage Spaces, the mirror, its filesystem and startup attachment remain
+future stages. The UI distinguishes **Production prerequisites: READY** from
+**Production deployment: PREVIEW ONLY**.
+
+Creation requires four uniquely proven NTFS / Healthy / PREPARED hosts, fresh
+volume and free-space evidence, protected-disk exclusions, and successful current-
+session post-format four-member temporary validation with cleanup. A saved receipt
+alone does not authorize creation after restarting the app. The existing temporary
+probe remains exactly **8192 MiB**, expandable, with its original cleanup behavior.
+
+Run as administrator, review all four physical identities, Volume GUIDs, paths,
+current free space, retained reserve and recalculated size, then type
+**CREATE PRODUCTION VHDXS**. This authorizes file creation and temporary verification
+only. Size uses the existing policy: smallest usable host capacity minus
+`max(2 GiB, 8%)` reserve and 256 MiB overhead, rounded down to 256 MiB. Approximately
+26 GiB is an estimate for the current hosts, never a hard-coded size.
+
+Authoritative paths are `\\?\Volume{GUID}\USBArrayManager\slotN.vhdx`; drive letters
+are display-only. All four targets are checked before creation. Any existing target
+or manifest blocks a new creation attempt. Files are never overwritten, adopted,
+automatically renamed, deleted or recreated. A partial failure stops immediately,
+retains successful files and records **INCOMPLETE / NEEDS REVIEW**.
+
+**Explicit resume (v0.8.1 fix):** read-only inspection now reconciles each current
+file against its manifest ownership, instead of trusting an interrupted overall
+state or stale per-member status. Reports distinguish creation records from
+currently proven owned files; older queued progress cannot hide a later creation.
+For a genuinely incomplete set, **Resume production VHDX creation** first proves
+all hosts, GUIDs, existing file/native identities, missing targets and recalculated
+common size. Creation still requires current-session temporary validation and
+administrator access. Type **RESUME PRODUCTION VHDXS** after reviewing the exact
+preserved and missing slots. Execution rechecks the review and creates only the
+never-created absent members, then verifies all four together and detaches them.
+Previously owned files that disappear are never recreated. Changed files, foreign
+targets, unexpected attachments or a changed manifest/size block resume. A complete
+owned set, including an interrupted verification, offers explicit verification
+only; no file creation occurs. Resume failure retains every file and requires
+another explicit review, with no automatic retry.
+
+The PC manifest is `%USERPROFILE%\Documents\USBArrayManager\production_vhdx.json`.
+It records host proof, exact paths, native VHDX UUIDs, file ownership, logical size,
+creation results, attached virtual-disk identities, separate verification generation
+and per-member detach results. Native file handles protect the exact paths during
+operations. Verification excludes physical USB disks and unrelated virtual disks;
+all four members must be raw, healthy, exactly sized and simultaneously CanPool=True.
+No initialization, partitioning or filesystem creation is performed inside them.
+
+Startup inspection is read-only and never attaches files. A complete saved set is
+shown as found with verification stale until an explicit **VERIFY PRODUCTION VHDXS**
+action revalidates its ownership and hosts, attaches all four, verifies them together
+and detaches them. Missing, changed, foreign or incomplete files require review.
+Existing complete-file verification does not reuse a temporary-probe result as
+production proof. Created, verified and detached counts are shown separately.
+
+Validation after the background inventory fix: **377 tests passed**, including
+simulated Windows/native and GUI workflows. The current live manifest records a
+later user-run with 4/4 created, simultaneous CanPool=True and clean detach. A
+read-only audit independently confirmed the four current owned files/UUIDs and
+detached state. No production create/attach/resume or pool operation was executed
+while implementing this fix; resume execution is tested with simulated storage.
+
+## Known-good v0.8.0 baseline — Confirmed USB host preparation
+
+**Post-format reconciliation:** host capacity/free-space checks are shared with
+Production Readiness. The current volume must fit its uniquely associated
+Get-Disk.Size, with `0 <= free <= volume capacity`; geometry-rounded
+Win32_DiskDrive.Size remains unchanged for physical identity. NTFS metadata and
+existing files consume space, so free space need not equal either capacity.
+Production sizing uses the current volume and independently enforces growth,
+overhead and reserve requirements. No old FAT32 capacity or fixed 256 MiB
+before/after delta is used to approve the new NTFS filesystem. A failed historical
+rediscovery is recovered by **Recheck selected host (read-only)**, recording the
+freshly proven NTFS Volume GUID/health/capacity without formatting again.
+Production Readiness includes the exact Host Preparation reconciliation decisions;
+it cannot omit an unresolved NEEDS REVIEW record just because NTFS is present.
 
 **Host Preparation actions:** a valid click snapshots the selected logical slot
 and immediately shows the action in progress. The active action and competing
@@ -19,7 +127,7 @@ Win32 volume/logical-disk dirty flags and the final normalized decision. Logs re
 only changed diagnostics. This view performs no scan, repair, dirty-bit clearing,
 format or preparation, and does not alter the safety gate.
 
-Read-only health audit: Slots 1, 2 and 4 currently report Get-Volume health Warning
+Earlier health audit, before the user's formatting: Slots 1, 2 and 4 reported Get-Volume health Warning
 (raw CIM code 1), Full Repair Needed (53263), and both dirty flags true. Slot 3
 reports Healthy (0), OK (2), dirty flags false. Direct MSFT_Volume agrees. Warning
 is a genuine provider result; unknown/missing health is not invented as Warning.
@@ -64,10 +172,70 @@ automatically upgrade records. A physical match alone does not bypass volume
 health, system/boot or application/state exclusions. The final Windows backing-
 disk check remains mandatory immediately before formatting.
 
+**Permanent diagnostic logs:** GUI and detection CLI sessions automatically write
+UTF-8 `.txt` files under `Documents/USBArrayManager/logs`. Logs include timestamp,
+process/thread and operation IDs, application lifecycle, GUI events, worker
+progress/results, complete diagnostic exceptions/tracebacks, native ownership
+evidence, persistence revisions, Windows command/script input and stdout/stderr,
+Python/Qt messages and a startup snapshot of saved PC state. No environment
+variables are dumped. Logging never runs an additional USB/storage operation.
+
+Each process/session has a unique filename. Files split at approximately 10 MiB
+(one complete diagnostic record may exceed this), keeping every old part without
+automatic deletion. Each record is flushed; errors and orderly shutdown also
+request an OS sync. An optional `_crash.txt` records native fatal traces supported
+by Python; it may remain empty during normal operation. Hard power loss or abrupt
+termination cannot guarantee a final shutdown record.
+
+**Logs / Details** shows the active path and an **Open log folder** button.
+**Clear visible log** clears only the on-screen text, not saved files. If permanent
+logging cannot write, the page shows an explicit error; cleanup still follows its
+original safety rules. The logger records existing metadata on startup but cannot
+reconstruct earlier in-memory messages which were never persisted. Logs contain
+local drive identities/paths and are kept on this computer; nothing is uploaded.
+
+**Moving drives between hub ports:** logical slots follow the saved physical
+member, not its drive letter, disk number or hub socket. If Windows reports a
+different Container ID (as observed when these drives switched from USB 2 to
+USB 3), ordinary reconciliation still blocks the unapproved identity change.
+Select a drive in Overview and choose **Review drive connections…**. The review
+can remember the listed connections only when full USB device ID, PnP ID and
+serial uniquely agree, model/capacity agree, and all existing Storage UniqueId
+evidence is unchanged. It rejects missing or shared evidence and any other
+identity change. Cancel leaves the saved file unchanged.
+
+After confirmation, a fresh read-only inventory must still match the review;
+the state revision must also be unchanged. Approved connection profiles are
+saved in `slots.json` and survive restart, allowing the same member to move
+between ports and return to an approved connection without another approval.
+Original reservations, preparation references, production approvals and cleanup
+blocks are preserved. This review permits slot recognition only; it does not
+renew old host-preparation or production proofs, perform a benchmark, or alter
+USB/VHDX files. Those operations retain their own fresh identity checks.
+
+If an already-prepared NTFS host now uses an approved connection but Host
+Preparation reports `NO MATCH`, select that member and choose **Review NTFS
+host connection (no USB changes)…**. Review its serial, original/current
+Container ID and unchanged NTFS Volume GUID, then type `RECHECK SLOT n` for the
+selected slot. A fresh inventory and Windows volume-to-physical-device query
+must prove the same host after confirmation. Missing/conflicting/shared evidence,
+changed volume or stale saved-state revisions reject the operation.
+
+This records a separate connection authorization in `host_preparation.json`;
+original slot evidence and the previous host observation remain preserved.
+It applies to NTFS rechecks only and never grants FAT32 formatting consent.
+Ordinary refresh does not create this authorization. The saved profile and its
+identity must still be valid whenever it is used. The operation invalidates old
+four-member validation, preserves cleanup blocks, and leaves production manifests
+unchanged. Existing production files may still require separate identity review.
+The top prerequisites label now follows the production readiness checks,
+including Host Preparation; backend capability `SUPPORTED` alone is not `READY`.
+
 Read-only audit on 2026-10-16 found a unique physical proof for all four saved
 members. Under the revised destructive-format policy, Slots 1, 2 and 4 qualify
 only for the extra-acknowledgement review; Slot 3 is READY FOR PREPARATION.
-All remain FAT32, 0/4 PREPARED. The policy does not suppress or repair warnings.
+That earlier audit recorded FAT32, 0/4 PREPARED; it predates the user's formatting.
+The policy does not suppress or repair warnings.
 The user's saved slots and USB filesystems were left unchanged by the audit.
 
 Open **Backend / Deployment → Host Preparation** to inspect all four assigned
@@ -542,9 +710,9 @@ It creates one unique 8 GiB expandable VHDX per member inside a separate
 invocation-owned directory under `.usb-array-manager-vhdx-test`.
 
 Creation and attachment commands still run one at a time. All four VHDXs then
-remain attached during a shared Storage Spaces capability snapshot. The existing
-DiskPart lifecycle, inventory fallback, and Storage Spaces matching helpers are
-reused. Read-only `Get-DiskImage` links each exact file path to its attached disk;
+remain attached during a shared Storage Spaces capability snapshot. Existing
+DiskPart creation/attachment, inventory fallback, and Storage Spaces matching
+helpers are reused. Read-only `Get-DiskImage` links each exact file path to its attached disk;
 file-backed type, virtual size, disk identity, UniqueId, DeviceId/ObjectId and
 virtual model are checked where exposed. All four image links are checked again
 after the capability queries. Ambiguous or duplicate mappings are rejected.
@@ -561,14 +729,27 @@ PARTIAL/FAILED and a per-slot reason. Production deployment remains a separate
 assessment: FAT32 does not alone block this small expandable temporary test, but
 still blocks production VHDXs larger than its single-file limit.
 
-A `finally` cleanup attempts every owned member independently, even after a
-creation or attachment failure. Ownership is tracked through the unique private
-directory and file identity. Cleanup detaches by the temporary file path and
-deletes only that invocation's file; a replaced file is preserved. Detach failures
-keep the file for recovery. Any leftover or potentially attached member is listed
-explicitly and further VHDX testing in that session is blocked until the issue is
-resolved and the app restarted. Window close requests a stop between stages and
-waits for cleanup; it never terminates the worker.
+A `finally` cleanup handles each member independently, even after another member
+fails. Each file uses `OwnedTemporaryFile` identity proof. After attachment, the
+same file stays pinned while `ProbeAttachment` retains and proves its native
+virtual-disk handle. Cleanup revalidates that exact attachment, detaches through
+the retained handle, verifies detachment, closes the handle, then deletes only
+the proven original file by handle. There is no pathname-only detach fallback.
+Missing ownership or a replaced/renamed file preserves the artifact and fails
+closed; partial attachment without a confirmed receipt is never detached.
+
+Before the worker starts, all four RUNNING records are saved atomically under
+`probe_cleanup` in `host_preparation.json`. File and attachment identities are
+checkpointed independently for each member. Completion is saved before READY can
+be published. Unproven cleanup, interrupted work or a failed metadata write blocks
+further probes and production readiness across restart. Ordinary refresh cannot
+clear the block. **Recheck cleanup** performs read-only identity reconciliation;
+it does not detach or delete anything. Path disappearance alone is insufficient.
+Window close requests a stop between stages and waits for cleanup.
+
+Artifacts left by an older version without these durable receipts are not
+automatically adopted or removed. They require separate identity-proven recovery
+before testing again; installing this fix or restarting does not clean them up.
 
 This capability test creates no pool, partitions, filesystem or production VHDX,
 and performs no benchmarks. Existing Benchmark All, Probe All 4, and Performance

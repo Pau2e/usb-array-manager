@@ -3,11 +3,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from usb_array_manager.models.storage_device import StorageDevice
+from usb_array_manager.services.physical_identity import (
+    PROOF_FIELDS, STRONG_FIELDS, compare_physical, identity_values,
+    normalize_field, valid_container,
+)
+from usb_array_manager.services.state_file import StateFile, StateSnapshot
 
 SLOT_COUNT = 4
 SCHEMA_VERSION = 1
@@ -27,6 +33,12 @@ class SlotStoreError(RuntimeError):
 
 class SlotConflictError(SlotStoreError):
     """Raised when a requested slot is already reserved."""
+
+
+@dataclass(frozen=True)
+class SlotConnectionReview:
+    assignments: StateSnapshot
+    candidates: tuple[tuple[int, StorageDevice], ...]
 
 
 def default_slot_config_path() -> Path:
@@ -60,8 +72,15 @@ class SlotStore:
 
     def reconcile(self, devices: list[StorageDevice]) -> list[StorageDevice]:
         assignments = self._load_assignments()
-        identities = [_identity_from_device(device) for device in devices]
-        matches = _match_assignments(identities, assignments)
+        matches = _match_assignments(devices, assignments)
+        blocked = _blocked_reservations(devices, assignments, matches)
+        if blocked:
+            raise SlotConflictError(
+                "Slot identity reconciliation blocked; saved reservations unchanged. "
+                + "; ".join(
+                    f"Slot {slot}: {reason}" for slot, reason in sorted(blocked.items())
+                )
+            )
 
         displayed: list[StorageDevice] = []
         matched_slots: set[int] = set()
@@ -74,9 +93,16 @@ class SlotStore:
                 continue
 
             matched_slots.add(slot)
+            if _strong_conflicts(device, assignments[slot]):
+                # Explicit connection profiles recognize the logical member only.
+                # Never refresh the original preparation evidence from an alias.
+                continue
+            if not _has_saved_anchor(assignments[slot]):
+                # Retain the deliberate fingerprint/location legacy display
+                # policy, but never turn that weak match into saved strong proof.
+                continue
             updated_record = {
                 **assignments[slot],
-                "identity": identities[index],
                 "last_known_device": _snapshot_from_device(device),
                 # Keep assignment-time evidence for destructive preparation even
                 # as ordinary inventory reconciliation refreshes its snapshot.
@@ -116,20 +142,85 @@ class SlotStore:
         if slot is not None and slot in assignments and slot != current_slot:
             raise SlotConflictError(f"Slot {slot} is already reserved.")
 
+        existing = assignments.get(current_slot)
+        if existing is not None:
+            matched = _match_assignments([device], assignments).get(0)
+            if matched != current_slot:
+                conflicts = _strong_conflicts(device, existing)
+                detail = (
+                    "conflicting strong evidence: " + ", ".join(conflicts)
+                    if conflicts
+                    else "identity is unavailable or ambiguous"
+                )
+                raise SlotConflictError(
+                    f"Slot {current_slot} reservation unchanged: {detail}."
+                )
+            if slot == current_slot:
+                return
+
         if current_slot is not None:
             assignments.pop(current_slot, None)
 
         if slot is not None:
-            assignments[slot] = {
-                "identity": _identity_from_device(device),
-                "last_known_device": _snapshot_from_device(device),
-                "preparation_reference": _snapshot_from_device(device),
-            }
+            assignments[slot] = (
+                existing
+                if existing is not None
+                else {
+                    "identity": _identity_from_device(device),
+                    "last_known_device": _snapshot_from_device(device),
+                    "preparation_reference": _snapshot_from_device(device),
+                }
+            )
 
         self._save_assignments(assignments)
 
     def reserved_slots(self) -> set[int]:
         return set(self._load_assignments())
+
+    def review_connections(self, devices: list[StorageDevice]) -> SlotConnectionReview:
+        """Read-only proposal; a changed Container ID is never learned by polling."""
+        assignments = self._read_assignments(self.path)
+        candidates = _connection_candidates(devices, assignments)
+        if not candidates:
+            raise SlotConflictError(
+                "No unique connection change can be reviewed. Full USB device ID, "
+                "PnP ID and serial must agree; only Container ID may change. "
+                "Missing or shared identity evidence requires further investigation."
+            )
+        return SlotConnectionReview(assignments, candidates)
+
+    def approve_connections(
+        self, review: SlotConnectionReview, devices: list[StorageDevice]
+    ) -> tuple[int, ...]:
+        """Commit confirmed profiles after a NEW inventory, using the reviewed revision.
+
+        This changes slot recognition, not host preparation or production consent.
+        Callers must obtain explicit confirmation before invoking this method.
+        """
+        if not isinstance(review, SlotConnectionReview) or not review.candidates:
+            raise SlotStoreError("Missing connection review; review again.")
+        assignments = review.assignments
+        if not isinstance(assignments, StateSnapshot):
+            raise SlotStoreError("Missing reviewed state revision.")
+        candidates = _connection_candidates(devices, assignments)
+        expected = {slot: identity_values(device) for slot, device in review.candidates}
+        current = {slot: identity_values(device) for slot, device in candidates}
+        if expected != current:
+            raise SlotConflictError("Drive identity changed after confirmation; review again.")
+        # Work on a detached copy so a rejected CAS cannot mutate the review.
+        import copy
+
+        updated = assignments.project(copy.deepcopy(dict(assignments)))
+        at = datetime.now(timezone.utc).isoformat()
+        for slot, device in candidates:
+            profiles = updated[slot].setdefault("connection_profiles", [])
+            profiles.append({
+                "policy_version": 1,
+                "approved_at": at,
+                "reference": _snapshot_from_device(device),
+            })
+        self._save_assignments(updated)
+        return tuple(slot for slot, _ in candidates)
 
     def preparation_reference(self, slot: int) -> StorageDevice:
         """Assignment evidence, never refreshed from a weaker inventory match."""
@@ -183,10 +274,10 @@ class SlotStore:
         """Return reserved slots that have identity evidence but no unique match."""
         assignments = self._load_assignments()
         identities = [_identity_from_device(device) for device in devices]
-        matches = _match_assignments(identities, assignments)
+        matches = _match_assignments(devices, assignments)
         unmatched_devices = set(range(len(devices))) - set(matches)
         unmatched_slots = set(assignments) - set(matches.values())
-        ambiguous: set[int] = set()
+        ambiguous: set[int] = set(_blocked_reservations(devices, assignments, matches))
         for field in _IDENTITY_MATCH_ORDER:
             device_values = _group_identity_values(
                 {index: identities[index] for index in unmatched_devices}, field
@@ -201,21 +292,19 @@ class SlotStore:
         return ambiguous
 
     def _load_assignments(self) -> dict[int, dict[str, Any]]:
-        if not self.path.exists():
-            if self._legacy_path is not None and self._legacy_path.exists():
-                assignments = self._read_assignments(self._legacy_path)
-                self._save_assignments(assignments)
-                return assignments
-            return {}
-
-        return self._read_assignments(self.path)
+        assignments = self._read_assignments(self.path)
+        if assignments._revision is None and self._legacy_path is not None and self._legacy_path.exists():
+            legacy = self._read_assignments(self._legacy_path)
+            assignments = assignments.project(legacy, root=legacy._root)
+            self._save_assignments(assignments)
+        return assignments
 
     def _read_assignments(self, path: Path) -> dict[int, dict[str, Any]]:
         try:
-            raw_data = json.loads(path.read_text(encoding="utf-8"))
+            raw_data = StateFile(path).read({"schema_version": SCHEMA_VERSION, "slots": {}})
         except (OSError, json.JSONDecodeError) as error:
             raise SlotStoreError(
-                f"Could not read slot configuration: {path}"
+                f"Could not read slot configuration: {path}: {error}"
             ) from error
 
         if not isinstance(raw_data, dict) or raw_data.get("schema_version") != 1:
@@ -241,11 +330,15 @@ class SlotStore:
             ):
                 raise SlotStoreError("The slot configuration contains an invalid record.")
             assignments[slot] = record
+            _connection_profiles(record)  # Unsupported/untrusted profiles fail closed.
 
-        return assignments
+        return raw_data.project(assignments)
 
     def _save_assignments(self, assignments: dict[int, dict[str, Any]]) -> None:
+        if not isinstance(assignments, StateSnapshot):
+            raise SlotStoreError("Missing slot state revision; reload before saving.")
         data = {
+            **assignments._root,
             "schema_version": SCHEMA_VERSION,
             "slots": {
                 str(slot): assignments[slot] for slot in sorted(assignments)
@@ -253,23 +346,18 @@ class SlotStore:
         }
 
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary_path = self.path.with_suffix(".tmp")
-            with temporary_path.open("w", encoding="utf-8", newline="\n") as file:
-                json.dump(data, file, indent=2, ensure_ascii=False)
-                file.write("\n")
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary_path, self.path)
+            StateFile(self.path).commit(assignments, data)
         except OSError as error:
             raise SlotStoreError(
-                f"Could not save slot configuration: {self.path}"
+                f"Could not save slot configuration: {self.path}: {error}"
             ) from error
 
 
 def _identity_from_device(device: StorageDevice) -> dict[str, Any]:
-    storage_unique_id = _normalize(device.storage_unique_id)
-    unique_id_format = _normalize(device.storage_unique_id_format)
+    storage_unique_id = normalize_field("storage_unique_id", device.storage_unique_id)
+    unique_id_format = normalize_field(
+        "storage_unique_id_format", device.storage_unique_id_format
+    )
     if storage_unique_id and unique_id_format:
         storage_unique_id = f"{unique_id_format}:{storage_unique_id}"
 
@@ -289,9 +377,10 @@ def _identity_from_device(device: StorageDevice) -> dict[str, Any]:
 
     return {
         "storage_unique_id": storage_unique_id,
-        "container_id": _normalize(device.container_id),
-        "usb_device_id": _normalize(device.usb_device_id),
-        "pnp_device_id": _normalize(device.pnp_device_id),
+        "container_id": normalize_field("container_id", device.container_id),
+        "usb_device_id": normalize_field("usb_device_id", device.usb_device_id),
+        "pnp_device_id": normalize_field("pnp_device_id", device.pnp_device_id),
+        "serial_number": normalize_field("serial_number", device.serial_number),
         "fingerprint": fingerprint,
         "location_paths": sorted(
             location
@@ -302,31 +391,35 @@ def _identity_from_device(device: StorageDevice) -> dict[str, Any]:
 
 
 def _match_assignments(
-    device_identities: list[dict[str, Any]],
+    devices: list[StorageDevice],
     assignments: dict[int, dict[str, Any]],
 ) -> dict[int, int]:
-    unmatched_devices = set(range(len(device_identities)))
+    device_identities = [_identity_from_device(device) for device in devices]
+    unmatched_devices = set(range(len(devices)))
     unmatched_slots = set(assignments)
     matches: dict[int, int] = {}
+    approved = {
+        (index, slot)
+        for index, device in enumerate(devices)
+        for slot, record in assignments.items()
+        if _approved_connection_match(device, record)
+        and _connection_unique(index, slot, devices, assignments)
+    }
 
     for field in _IDENTITY_MATCH_ORDER:
-        device_values = _group_identity_values(
-            {index: device_identities[index] for index in unmatched_devices}, field
-        )
-        slot_values = _group_identity_values(
-            {
-                slot: assignments[slot]["identity"]
-                for slot in unmatched_slots
-            },
-            field,
-        )
-
-        candidate_pairs: set[tuple[int, int]] = set()
-        for value in device_values.keys() & slot_values.keys():
-            if len(device_values[value]) == 1 and len(slot_values[value]) == 1:
-                candidate_pairs.add(
-                    (device_values[value][0], slot_values[value][0])
-                )
+        candidate_pairs = {
+            (index, slot)
+            for index in unmatched_devices
+            for slot in unmatched_slots
+            if (not _strong_conflicts(devices[index], assignments[slot])
+                or (index, slot) in approved)
+            and (not assignments[slot].get("connection_profiles")
+                 or _connection_unique(index, slot, devices, assignments))
+            and (field in STRONG_FIELDS or not _has_saved_anchor(assignments[slot]))
+            and _field_matches(
+                devices[index], device_identities[index], assignments[slot], field
+            )
+        }
 
         device_candidates: dict[int, set[int]] = {}
         slot_candidates: dict[int, set[int]] = {}
@@ -346,6 +439,206 @@ def _match_assignments(
         unmatched_slots.difference_update(matches.values())
 
     return matches
+
+
+_CONFLICT_FIELDS = (*STRONG_FIELDS, "serial_number", "storage_unique_id_format")
+
+
+def _connection_candidate(device, record) -> bool:
+    """Narrow eligibility for an EXPLICIT review, never automatic strong proof."""
+    if not device.is_connected or (device.bus_type or "").casefold() != "usb":
+        return False
+    current = identity_values(device)
+    if not valid_container(current["container_id"]):
+        return False
+    sources = _saved_evidence(record)
+    containers = {
+        normalize_field("container_id", source.get("container_id"))
+        for source in sources if source.get("container_id")
+    }
+    if len(containers) != 1 or not all(valid_container(c) for c in containers):
+        return False
+    if current["container_id"] in containers:
+        return False
+    required = {"usb_device_id", "pnp_device_id", "serial_number", "model", "capacity_bytes"}
+    for field in PROOF_FIELDS:
+        if field == "container_id":
+            continue
+        values = {
+            value for source in sources
+            if (value := normalize_field(field, source.get(field))) is not None
+        }
+        if (field in required and not values) or (values and values != {current[field]}):
+            return False
+        if field in (*STRONG_FIELDS, "storage_unique_id_format") and not values and current[field] is not None:
+            # This review permits only a Container ID transition. A newly
+            # appearing storage identity needs its separate physical-proof review.
+            return False
+    return compare_physical(device, device).proven
+
+
+def _connection_profiles(record) -> tuple[StorageDevice, ...]:
+    profiles = record.get("connection_profiles", [])
+    if not isinstance(profiles, list):
+        raise SlotStoreError("Untrusted connection profiles; explicit review required.")
+    references = []
+    seen = set()
+    for profile in profiles:
+        if (not isinstance(profile, dict) or profile.get("policy_version") != 1
+                or not isinstance(profile.get("approved_at"), str)
+                or not profile["approved_at"]
+                or not isinstance(profile.get("reference"), dict)):
+            raise SlotStoreError("Unsupported connection profile; explicit review required.")
+        reference = replace(_device_from_snapshot(profile["reference"]), is_connected=True)
+        container = normalize_field("container_id", reference.container_id)
+        if not _connection_candidate(reference, record) or container in seen:
+            raise SlotStoreError("Conflicting connection profile; explicit review required.")
+        seen.add(container)
+        references.append(reference)
+    return tuple(references)
+
+
+def _approved_connection_match(device, record) -> bool:
+    return _connection_candidate(device, record) and any(
+        compare_physical(reference, device).proven
+        for reference in _connection_profiles(record)
+    )
+
+
+def _connection_unique(index, slot, devices, assignments) -> bool:
+    current = identity_values(devices[index])
+    fields = (*STRONG_FIELDS, "serial_number")
+    for other_index, other in enumerate(devices):
+        if other_index == index or not other.is_connected:
+            continue
+        if any(current[f] is not None and current[f] == normalize_field(f, getattr(other, f))
+               for f in fields):
+            return False
+    for other_slot, record in assignments.items():
+        if other_slot == slot:
+            continue
+        sources = [*_saved_evidence(record), *(identity_values(r) for r in _connection_profiles(record))]
+        if any(current[f] is not None and current[f] == normalize_field(f, source.get(f))
+               for source in sources for f in fields):
+            return False
+    return True
+
+
+def _connection_candidates(devices, assignments):
+    return tuple(
+        (slot, device)
+        for slot, record in sorted(assignments.items())
+        for index, device in enumerate(devices)
+        if _connection_candidate(device, record)
+        and not _approved_connection_match(device, record)
+        and _connection_unique(index, slot, devices, assignments)
+    )
+
+
+def _saved_evidence(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """Use existing physical fields and immutable preparation evidence as vetoes.
+
+    Old slot identities prefix Storage UniqueId with its format. Decode only a
+    known saved prefix; never guess by splitting an arbitrary identifier.
+    """
+    sources = [record["last_known_device"]]
+    if "preparation_reference" in record:
+        sources.append(record["preparation_reference"])
+    if "preparation_identity" in record:
+        proof = record["preparation_identity"]
+        if not isinstance(proof, dict) or proof.get("policy_version") != 1:
+            raise SlotStoreError(
+                "Unrecognized preparation identity proof; explicit review required."
+            )
+        sources.append(proof.get("reference"))
+    if any(not isinstance(source, dict) for source in sources):
+        raise SlotStoreError(
+            "Invalid saved identity evidence; explicit review required."
+        )
+    identity = {field: record["identity"].get(field) for field in _CONFLICT_FIELDS}
+    # Recover lossless snapshot values only when they encode to the historical
+    # slot representation. This preserves distinguishing internal whitespace.
+    decoded_storage = False
+    for field in (*STRONG_FIELDS, "serial_number"):
+        for source in sources:
+            raw = source.get(field)
+            if not isinstance(raw, str):
+                continue
+            encoded = _normalize(raw)
+            if field == "storage_unique_id" and source.get("storage_unique_id_format"):
+                encoded = f"{_normalize(source['storage_unique_id_format'])}:{encoded}"
+            if identity[field] is not None and identity[field] == encoded:
+                identity[field] = raw
+                if field == "storage_unique_id":
+                    decoded_storage = True
+                break
+    storage = identity["storage_unique_id"]
+    if isinstance(storage, str) and not decoded_storage:
+        for source in sources:
+            prefix = _normalize(source.get("storage_unique_id_format"))
+            if prefix and storage.startswith(prefix + ":"):
+                identity["storage_unique_id"] = storage[len(prefix) + 1 :]
+                break
+    return [identity, *sources]
+
+
+def _strong_conflicts(device: StorageDevice, record: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(
+        field
+        for field in _CONFLICT_FIELDS
+        if any(
+            (saved := normalize_field(field, source.get(field))) is not None
+            and (current := normalize_field(field, getattr(device, field))) is not None
+            and saved != current
+            for source in _saved_evidence(record)
+        )
+    )
+
+
+def _has_saved_anchor(record: dict[str, Any]) -> bool:
+    return any(
+        normalize_field(field, source.get(field)) is not None
+        for source in _saved_evidence(record)
+        for field in STRONG_FIELDS
+    )
+
+
+def _field_matches(device, identity, record, field) -> bool:
+    if field in STRONG_FIELDS:
+        current = normalize_field(field, getattr(device, field))
+        return current is not None and any(
+            current == normalize_field(field, source.get(field))
+            for source in _saved_evidence(record)
+        )
+    return bool(
+        _group_identity_values({0: identity}, field).keys()
+        & _group_identity_values({0: record["identity"]}, field).keys()
+    )
+
+
+def _blocked_reservations(devices, assignments, matches) -> dict[int, str]:
+    blocked = {}
+    for index, device in enumerate(devices):
+        if index in matches:
+            continue
+        identity = _identity_from_device(device)
+        for slot, record in assignments.items():
+            if slot in matches.values() or not any(
+                _field_matches(device, identity, record, field)
+                for field in _IDENTITY_MATCH_ORDER
+            ):
+                continue
+            conflicts = _strong_conflicts(device, record)
+            if conflicts:
+                blocked[slot] = "conflicting strong evidence: " + ", ".join(conflicts)
+            elif _has_saved_anchor(record) and not any(
+                _field_matches(device, identity, record, field)
+                for field in STRONG_FIELDS
+            ):
+                blocked[slot] = (
+                    "strong identity unavailable; weak evidence cannot claim this reservation"
+                )
+    return blocked
 
 
 def _group_identity_values(

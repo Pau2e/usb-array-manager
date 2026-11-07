@@ -6,7 +6,10 @@ from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+from probe_attachment_fakes import capture_fake_probe_attachment
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QHeaderView, QMessageBox
@@ -25,7 +28,7 @@ from usb_array_manager.services.batch_results import (
     average_benchmark_results,
     average_vhdx_comparisons,
 )
-from usb_array_manager.services.benchmark import BenchmarkError, BenchmarkSettings, _WriteMetrics
+from usb_array_manager.services.benchmark import BenchmarkError, BenchmarkSettings, _sequential_write
 from usb_array_manager.services.benchmark_store import BenchmarkStore
 from usb_array_manager.services.raid10_plan_store import Raid10PlanStore
 from usb_array_manager.services.slot_store import SlotStore
@@ -110,6 +113,8 @@ class BatchOperationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.stack = ExitStack()
+        self.stack.enter_context(patch("usb_array_manager.ui.main_window.HostWriteTarget",
+                                      return_value=SimpleNamespace(root=self.root, revalidate=lambda: None)))
         stores = {
             "SlotStore": SlotStore(self.root / "slots.json"),
             "BenchmarkStore": BenchmarkStore(self.root / "benchmarks.json"),
@@ -141,7 +146,8 @@ class BatchOperationTests(unittest.TestCase):
         self.temp.cleanup()
 
     def wait_until(self, predicate):
-        deadline = time.monotonic() + 5
+        # Real durable metadata writes run even when all USB/VHDX I/O is mocked.
+        deadline = time.monotonic() + 20
         while not predicate() and time.monotonic() < deadline:
             self.application.processEvents()
             threading.Event().wait(0.001)
@@ -159,9 +165,22 @@ class BatchOperationTests(unittest.TestCase):
     def together_result(self):
         members = tuple(VhdxTogetherMember(
             slot=item.slot, vhdx_path=f"T:/temporary/slot{item.slot}.vhdx",
-            disk=replace(probe_result(item.slot).virtual_disk, disk_number=item.slot + 7),
+            disk=replace(probe_result(item.slot).virtual_disk, disk_number=item.slot + 7,
+                         identity=f"VHDX-{item.slot}", storage_unique_id=f"VHDX-{item.slot}"),
             identity_verified=True, status="READY", reason="",
             cleanup_status="Detached and temporary file deleted",
+            cleanup_identity={"canonical_path": f"T:/temporary/slot{item.slot}.vhdx",
+                              "volume": 123, "file_id": f"{item.slot:032x}",
+                              "legacy_volume": 123, "legacy_index": item.slot, "created": 100},
+            cleanup_attachment_identity={"attachment_verified": True,
+                                         "path": f"T:/temporary/slot{item.slot}.vhdx",
+                                         "file_volume": 123, "file_index": item.slot,
+                                         "image_id": f"11111111-2222-3333-4444-{item.slot:012d}",
+                                         "logical_bytes": 8192 * 1024**2,
+                                         "disk_unique_id": f"VHDX-{item.slot}",
+                                         "disk_object_id": f"DISK-{item.slot}",
+                                         "physical_object_id": f"PHYSICAL-{item.slot}"},
+            source_identity=f"UNIQUE-{item.slot}",
         ) for item in self.devices)
         return VhdxTogetherResult("READY", "4/4 VHDX members READY simultaneously", members, True)
 
@@ -441,49 +460,65 @@ class BatchOperationTests(unittest.TestCase):
         benchmark_paths = []
 
         class Runner:
-            def create(self, path, _size):
+            probe_unique = "TEST-VHDX"
+
+            def create(self, path, _size, *, created_file_callback=None):
                 # The previous call must have removed its VHDX and benchmark files.
                 self_path_files = list(root.rglob("*.vhdx"))
                 if self_path_files:
                     raise AssertionError(f"Previous files remain: {self_path_files}")
                 events.append("create")
+                self.created_size = _size
                 path.write_bytes(b"temporary test fixture")
+                if created_file_callback is not None:
+                    created_file_callback(path)
 
             def attach(self, _path, *, prepare_filesystem):
                 events.append("attach")
-                return VhdxDiskInfo(42, "TEST-VHDX", "File Backed Virtual", "SSD", True, "OK", "Healthy", str(root), size_bytes=1024)
+                self.attachment_native.attached = True
+                return VhdxDiskInfo(42, "TEST-VHDX", "File Backed Virtual", "SSD", True, "OK", "Healthy", str(root), size_bytes=1024, storage_unique_id="TEST-VHDX")
+
+            def capture_probe_attachment(self, path, owner):
+                return capture_fake_probe_attachment(self, path, owner)
+
+            def prepare_performance_filesystem(self, path, disk, attachment):
+                attachment.revalidate()
+                return disk
 
             def detach(self, _path):
                 events.append("detach")
 
+            def benchmark_target(self, _path, _root):
+                # Explicit simulated proof; never invoke real storage queries.
+                from contextlib import nullcontext
+                return nullcontext(lambda: None)
+
         def execute(item, **kwargs):
-            result = probe_vhdx_backend(
-                item, performance=kwargs["performance"], root=root, runner=Runner(),
-                settings=VhdxProbeSettings(
-                    vhdx_size_bytes=1024, free_space_reserve_bytes=0,
-                    benchmark_settings=BenchmarkSettings(
-                        file_size_bytes=65536, block_size_bytes=4096,
-                        sample_size_bytes=16384, burst_size_bytes=16384,
-                        free_space_reserve_bytes=0,
+            with patch("usb_array_manager.services.vhdx_probe.HostWriteTarget",
+                       return_value=SimpleNamespace(root=root, revalidate=lambda: None)):
+                result = probe_vhdx_backend(
+                    item, performance=kwargs["performance"], root=root, runner=Runner(),
+                    settings=VhdxProbeSettings(
+                        vhdx_size_bytes=1024, free_space_reserve_bytes=0,
+                        benchmark_settings=BenchmarkSettings(
+                            file_size_bytes=65536, block_size_bytes=4096,
+                            sample_size_bytes=16384, burst_size_bytes=16384,
+                            free_space_reserve_bytes=0,
+                        ),
                     ),
-                ),
-                elevation_checker=lambda: True,
-            )
+                    elevation_checker=lambda: True,
+                )
             self.assertEqual(list(root.iterdir()), [])
             events.append("deleted")
             return result
 
-        def write_fixture(path, *_args):
+        def write_fixture(path, *args, **kwargs):
             benchmark_paths.append(path)
-            path.write_bytes(b"temporary benchmark fixture")
-            return _WriteMetrics(50, 60, 40, .1)
+            return _sequential_write(path, *args, **kwargs)
 
-        def read_fixture(path, *_args):
-            self.assertEqual(path.read_bytes(), b"temporary benchmark fixture")
-            return 100
-
-        # Exercise both real cleanup paths while replacing only physical I/O measurements.
-        with patch("usb_array_manager.services.benchmark._validate_alignment"), patch("usb_array_manager.services.benchmark._sequential_write", side_effect=write_fixture), patch("usb_array_manager.services.benchmark._sequential_read", side_effect=read_fixture), patch("usb_array_manager.ui.main_window.probe_vhdx_backend", side_effect=execute):
+        # Tiny local benchmark files exercise real ownership and both cleanup paths.
+        # VHDX/storage operations remain simulated by Runner above.
+        with patch("usb_array_manager.services.benchmark._sequential_write", side_effect=write_fixture), patch("usb_array_manager.ui.main_window.probe_vhdx_backend", side_effect=execute):
             self.window._start_vhdx_batch(performance=True, runs=3)
             self.finish()
         self.assertEqual(events, ["create", "attach", "detach", "deleted"] * 12)
@@ -492,6 +527,13 @@ class BatchOperationTests(unittest.TestCase):
 
     def test_probe_cleanup_failure_prevents_any_more_vhdx_operations(self):
         with patch("usb_array_manager.ui.main_window.probe_vhdx_backend", return_value=probe_result(1, status=UNKNOWN, cleanup_status="FAILED to detach", leftover_path="leftover.vhdx")) as probe:
+            self.window._start_vhdx_batch(performance=False, runs=1)
+            self.finish()
+        self.assertEqual(probe.call_count, 1)
+        self.assertIn("cleanup failed; batch stopped", self.window._backend_tab.batch_summary.text())
+
+    def test_probe_all_stops_for_unproven_cleanup_even_without_visible_leftover(self):
+        with patch("usb_array_manager.ui.main_window.probe_vhdx_backend", return_value=probe_result(1, status=UNKNOWN, cleanup_status="FAILED to delete: UNPROVEN / INCOMPLETE: identity unavailable", leftover_path=None)) as probe:
             self.window._start_vhdx_batch(performance=False, runs=1)
             self.finish()
         self.assertEqual(probe.call_count, 1)

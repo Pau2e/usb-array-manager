@@ -29,7 +29,7 @@ from usb_array_manager.services.production_planning import (
     plan_production,
 )
 from usb_array_manager.services.raid_backend import VhdxStorageSpacesBackend
-from usb_array_manager.services.slot_store import SlotStore, SlotStoreError
+from usb_array_manager.services.slot_store import SlotConflictError, SlotStore, SlotStoreError
 from usb_array_manager.services.vhdx_probe import (
     ELIGIBILITY_PROBE_BYTES,
     DiskPartVhdxRunner,
@@ -124,7 +124,10 @@ class HostPreparationTests(unittest.TestCase):
 
     def test_saved_reference_survives_weaker_reconciliation(self):
         swapped = replace(self.before, serial_number="SWAPPED", capacity_bytes=16 * GIB)
-        self.slots.reconcile([swapped])
+        saved = self.slots.path.read_bytes()
+        with self.assertRaises(SlotConflictError):
+            self.slots.reconcile([swapped])
+        self.assertEqual(self.slots.path.read_bytes(), saved)
         self.assertEqual(
             self.slots.preparation_reference(1).serial_number, self.before.serial_number
         )
@@ -684,6 +687,10 @@ class PreparationWindowTests(unittest.TestCase):
 
         InventoryBenchmarkTabTests.setUp(self)
         self.window.refresh_devices = Mock()
+        # This fixture installs different physical members. Release its original
+        # disposable reservations explicitly; a claimed slot is not ownership.
+        for device in self.devices:
+            self.window._slot_store.assign(device, None)
         self.before = member()
         self.after = member(
             filesystem="NTFS",

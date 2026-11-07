@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from usb_array_manager.models.storage_device import StorageDevice
+from usb_array_manager.services.host_capacity import capacity_description
 
 DIRTY_FORMAT_REVIEW = (
     "FILESYSTEM DIRTY — DESTRUCTIVE FORMAT MAY CONTINUE WITH EXTRA ACKNOWLEDGEMENT"
@@ -145,6 +146,7 @@ def describe_health(device: StorageDevice, preparation_status: str, reason: str)
         f"Slot {device.slot}: read-only health provenance / decision",
         f"Preparation result: {preparation_status}",
         f"Preparation reason: {reason}",
+        capacity_description(device),
         "Health, operational state and dirty flags are distinct observations.",
         "These diagnostics do not scan, repair, format, clear a dirty bit or change eligibility.",
         "",
