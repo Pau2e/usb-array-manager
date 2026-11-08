@@ -2,7 +2,25 @@
 
 ## Current version
 
-**v0.8.1**
+**v0.8.2 — runtime diagnostics**
+
+The desktop and CLI now share versioned JSONL events and permanent rotating
+text logs. Seven read-only commands expose inventory, identity, health,
+cleanup, backend readiness, state validation and authorization summaries.
+The diagnostic service reuses GUI service decisions and correlates each JSON
+response with its durable session and operation records.
+
+Verification on 2026-11-09 covered all 861 discovered tests, including 50
+focused logging/diagnostic tests. All seven commands ran against the live
+installation. The response and event schemas validated, and all five runtime
+state documents retained their pre-check bytes. All four current hosts were
+PREPARED, the cleanup journal was clear, and the four production file
+observations required review. The standalone CLI has its own session evidence.
+
+The five v0.8.1 review findings below remain open. See the
+[v0.8.2 development report](docs/v0.8.2-report.md) for scope and validation.
+
+### v0.8.1 checkpoint
 
 Checkpoint, 2026-11-07. Temporary performance probes completed on all four
 USB members after the GPT preparation fix. The host connection review and

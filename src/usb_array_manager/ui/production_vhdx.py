@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from usb_array_manager.services.production_planning import gib
-from usb_array_manager.services.application_logging import log_event, log_exception
+from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
@@ -49,6 +49,10 @@ class ProductionWorker(QThread):
         self.progress.emit(dict(message=message, manifest=snapshot))
 
     def run(self):
+        with bind_operation("cleanup.recheck" if self.operation == "cleanup-recheck" else f"production.{self.operation}"):
+            self._run_action()
+
+    def _run_action(self):
         log_event("Production worker", f"Started: {self.operation}")
         try:
             result = self.function(self.report)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "usb-array-manager"
-version = "0.8.1"
+version = "0.8.2"
 description = "USB inventory, confirmed host preparation and persistent production VHDX verification"
 requires-python = ">=3.12"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
 
 [project.scripts]
 usb-array-detect = "usb_array_manager.__main__:main"
+usb-array-diagnostics = "usb_array_manager.diagnostics:main"
 usb-array-manager = "usb_array_manager.app:main"
 
 [tool.setuptools.packages.find]

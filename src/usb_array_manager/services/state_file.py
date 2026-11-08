@@ -12,25 +12,76 @@ import json
 import os
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from usb_array_manager.services.application_logging import log_event
+from usb_array_manager.services.application_logging import log_event, safety_event
+
+
+_observed_files = ContextVar("observed_state_files", default=None)
+
+
+@contextmanager
+def observe_state_files():
+    """Observe each atomically replaced PC document once without creating writer locks.
+
+    Ordinary writers take their existing locks. Each observed file is a snapshot,
+    not a transaction across different state files.
+    """
+    token = _observed_files.set({})
+    try:
+        yield
+    finally:
+        _observed_files.reset(token)
 
 
 class StateError(OSError):
     """State or writer ownership is unproven; reload/review before retrying."""
 
 
+def open_state_observation(path: Path):
+    """Read a PC metadata file while allowing its normal atomic replacement."""
+    if os.name != "nt":
+        return path.open("rb")
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    # GENERIC_READ, share read/write/delete, OPEN_EXISTING. This opens only
+    # application metadata, never the actual VHDX backing file.
+    handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    return os.fdopen(descriptor, "rb")
+
+
 class ProcessFileLock:
     """Windows exclusive-sharing handle, released by the OS on process exit."""
 
-    def __init__(self, path: Path, *, timeout: float = 2.0):
+    def __init__(self, path: Path, *, timeout: float = 2.0, existing_only: bool = False):
         self.path = path.resolve()
         self.timeout = timeout
+        self.existing_only = existing_only
         self._handle = None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.existing_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
+            if self.existing_only:
+                return self  # StateFile writes are Windows-only.
             raise StateError(
                 "Windows process-lock support is required for state writes."
             )
@@ -51,14 +102,18 @@ class ProcessFileLock:
         kernel.CloseHandle.restype = wintypes.BOOL
         deadline = time.monotonic() + self.timeout
         while True:
-            # No sharing, OPEN_ALWAYS. An existing file is not an ownership token.
+            # Observers join the same lock using OPEN_EXISTING. An older PC
+            # document can predate the lock; observing it never creates one.
             handle = kernel.CreateFileW(
-                str(self.path), 0xC0000000, 0, None, 4, 0x80, None
+                str(self.path), 0x80000000 if self.existing_only else 0xC0000000,
+                0, None, 3 if self.existing_only else 4, 0x80, None,
             )
             if handle not in (None, ctypes.c_void_p(-1).value):
                 self._kernel, self._handle = kernel, handle
                 return self
             error = ctypes.get_last_error()
+            if self.existing_only and error in (2, 3):
+                return self
             if error not in (32, 33) or time.monotonic() >= deadline:
                 raise StateError(
                     f"State writer lock unavailable ({error}): {self.path}"
@@ -107,8 +162,18 @@ class StateFile:
             return None
 
     def read(self, default: dict) -> StateSnapshot:
-        with ProcessFileLock(self.lock_path):
-            raw = self._bytes()
+        observed = _observed_files.get()
+        if observed is None:
+            with ProcessFileLock(self.lock_path):
+                raw = self._bytes()
+        else:
+            if self.path not in observed:
+                try:
+                    with ProcessFileLock(self.lock_path, existing_only=True), open_state_observation(self.path) as stream:
+                        observed[self.path] = stream.read()
+                except FileNotFoundError:
+                    observed[self.path] = None
+            raw = observed[self.path]
         try:
             value = (
                 json.loads(raw.decode("utf-8")) if raw is not None else dict(default)
@@ -134,6 +199,8 @@ class StateFile:
         return snapshot
 
     def commit(self, snapshot: StateSnapshot, data: dict | None = None) -> None:
+        if _observed_files.get() is not None:
+            raise StateError("Cannot commit application metadata during a read-only observation.")
         if not isinstance(snapshot, StateSnapshot) or snapshot._path != self.path:
             raise StateError(
                 "Missing or conflicting state revision; reload before saving."
@@ -151,7 +218,12 @@ class StateFile:
         except (TypeError, ValueError) as error:
             raise StateError(f"State serialization failed: {error}") from error
         with ProcessFileLock(self.lock_path):
-            if _revision(self._bytes()) != expected:
+            observed = _revision(self._bytes())
+            if observed != expected:
+                safety_event(
+                    "state_revision_conflict", precondition="compare_before_commit", result="blocked",
+                    details={"file": self.path.name, "expected": expected, "observed": observed},
+                )
                 log_event("Persistent state", f"STALE WRITE REJECTED: {self.path}")
                 raise StateError(
                     "State revision changed; stale write rejected. Reload and review again."
@@ -167,7 +239,12 @@ class StateFile:
                     stream.flush()
                     os.fsync(stream.fileno())
                 # Also catch changes by non-cooperating editors during staging.
-                if _revision(self._bytes()) != expected:
+                observed = _revision(self._bytes())
+                if observed != expected:
+                    safety_event(
+                        "state_revision_conflict", precondition="compare_before_replace", result="blocked",
+                        details={"file": self.path.name, "expected": expected, "observed": observed},
+                    )
                     log_event("Persistent state", f"STAGING CONFLICT: {self.path}")
                     raise StateError("State changed during staging; commit rejected.")
                 os.replace(staging, self.path)

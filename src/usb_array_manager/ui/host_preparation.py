@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager.services.host_preparation import PreparationConfirmation
-from usb_array_manager.services.application_logging import log_event, log_exception
+from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception
 from usb_array_manager.services.host_health import (
     DIRTY_FORMAT_REVIEW,
     dirty_format_exception,
@@ -187,6 +187,10 @@ class HostPreparationThread(QThread):
 
     def run(self):
         action = "NTFS connection review" if self.connection_review is not None else "legacy identity recording" if self.identity_only else "confirmed preparation" if self.confirmation else "read-only recheck"
+        with bind_operation(action, slot=self.slot):
+            self._run_action(action)
+
+    def _run_action(self, action):
         log_event("Host preparation worker", f"Slot {self.slot}: started {action}.")
         try:
             if self.connection_review is not None:

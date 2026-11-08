@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from usb_array_manager import __version__
 from usb_array_manager.services.application_logging import log_event, log_path, logging_status
 from usb_array_manager.models.raid_backend import SUPPORTED, BackendAssessment
 from usb_array_manager.models.storage_device import StorageDevice
@@ -243,8 +242,8 @@ class BackendDeploymentTab(QWidget):
         title = QLabel("RAID backend capability and deployment dry run")
         title.setStyleSheet("font-size: 18px; font-weight: 600;")
         safety = QLabel(
-            f"Production deployment remains PREVIEW ONLY. Version {__version__} adds separately confirmed "
-            "host preparation and persistent production VHDX file creation/verification. The 8 GiB capability tests remain temporary."
+            "Production deployment remains PREVIEW ONLY. Host preparation and production VHDX creation "
+            "require separate confirmation. The 8 GiB capability tests use temporary disks."
         )
         safety.setStyleSheet("color: #b00020; font-weight: 700;")
         safety.setWordWrap(True)

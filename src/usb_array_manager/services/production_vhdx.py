@@ -10,11 +10,13 @@ import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from usb_array_manager.services.application_logging import logged_operation, logged_callback
+from usb_array_manager import __version__
+
+from usb_array_manager.services.application_logging import logged_operation, logged_callback, safety_event, safety_failure
 
 from usb_array_manager.services.host_preparation import host_key, now
 from usb_array_manager.services.production_planning import ALIGNMENT, gib
-from usb_array_manager.services.state_file import StateFile
+from usb_array_manager.services.state_file import StateFile, open_state_observation
 
 PHRASE = "CREATE PRODUCTION VHDXS"
 VERIFY_PHRASE = "VERIFY PRODUCTION VHDXS"
@@ -79,6 +81,7 @@ class ProductionConfirmation:
     review: ProductionReview
     phrase: str
 
+    @safety_failure("production_authorization_blocked", precondition="typed_create_confirmation")
     def check(self):
         if self.phrase != PHRASE:
             raise ProductionError(
@@ -111,6 +114,7 @@ class ProductionResumeConfirmation:
     review: ProductionResumeReview
     phrase: str
 
+    @safety_failure("production_authorization_blocked", precondition="typed_resume_confirmation")
     def check(self):
         if self.phrase != RESUME_PHRASE:
             raise ProductionError(
@@ -125,36 +129,8 @@ class ProductionManifest:
         self._lock = _MANIFEST_LOCKS.setdefault(key, threading.RLock())
 
     def _read_text(self):
-        if os.name != "nt":
-            return self.path.read_text(encoding="utf-8")
-        # Share deletion of PC metadata so atomic replacement can coexist with
-        # status readers. Production VHDX handles NEVER share deletion.
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.CreateFileW.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.HANDLE,
-        ]
-        kernel.CreateFileW.restype = wintypes.HANDLE
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel.CreateFileW(str(self.path), 0x80000000, 7, None, 3, 0x80, None)
-        if handle in (None, ctypes.c_void_p(-1).value):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-        except Exception:
-            kernel.CloseHandle(handle)
-            raise
-        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
-            return stream.read()
+        with open_state_observation(self.path) as stream:
+            return stream.read().decode("utf-8")
 
     def load(self):
         with self._lock:
@@ -276,6 +252,11 @@ def verify_collection(rows, members, *, previous=None):
             or token(row.get("device_path"))
             != token(r"\\.\PhysicalDrive" + str(row.get("disk_number")))
         ):
+            safety_event("unexpected_device_state", slot=member.get("slot"),
+                         precondition="production_virtual_disk_proof", result="blocked",
+                         details={"attached": row.get("attached"), "bus_type": row.get("bus_type"),
+                                  "health": row.get("health"), "can_pool": row.get("can_pool"),
+                                  "partition_style": row.get("partition_style")})
             raise ProductionError(
                 f"Slot {slot}: exact production image/raw disk/health/CanPool proof failed. "
                 f"Observed size={row.get('disk_size')}/{row.get('physical_size')}; "
@@ -329,6 +310,7 @@ class ProductionVhdxService:
         self.verified_generation = None
         self.invalidated_temporary_proof = None
 
+    @safety_failure("production_authorization_blocked", precondition="production_prerequisites")
     def prerequisites(self, devices, *, require_temporary=True):
         if self.preparation.slots.reserved_slots() != SLOTS:
             raise ProductionError("Exactly four assigned logical slots are required.")
@@ -409,6 +391,8 @@ class ProductionVhdxService:
     def gate(self, devices):
         try:
             if self.preparation.elevated() is not True:
+                safety_event("production_authorization_blocked", precondition="administrator_token",
+                             result="blocked")
                 raise ProductionError(
                     "Run as administrator to create/verify production VHDX files."
                 )
@@ -523,7 +507,7 @@ class ProductionVhdxService:
                 data = self.manifest.draft(dict(
                     schema_version=1,
                     verification_version=1,
-                    producer_version="0.8.1",
+                    producer_version=__version__,
                     role=ROLE,
                     generation=uuid.uuid4().hex,
                     session=self.session_generation,
@@ -700,6 +684,9 @@ class ProductionVhdxService:
                     detached=False,
                     reason=str(error),
                 )
+                safety_event("unexpected_device_state", slot=member.get("slot"),
+                             precondition="production_file_observation", result="needs_review",
+                             details={"reason": observations[slot]["reason"], "path": member.get("path")})
         return observations
 
     def _require_owned_set(self, data, review, runner):
@@ -849,6 +836,8 @@ class ProductionVhdxService:
     def verify_existing(self, phrase, expected_generation, log=lambda _: None):
         log = logged_callback('Production VHDX', log)
         if phrase != VERIFY_PHRASE:
+            safety_event("production_authorization_blocked", precondition="typed_verification_confirmation",
+                         result="blocked")
             raise ProductionError(
                 "Explicit typed verification confirmation is required."
             )

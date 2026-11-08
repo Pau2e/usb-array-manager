@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager import __version__
-from usb_array_manager.services.application_logging import log_event, log_exception
+from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception
 from usb_array_manager.services.production_vhdx import ProductionManifest, ProductionVhdxService
 from usb_array_manager.ui.production_vhdx import ProductionWorker, ProductionConfirmationDialog
 from usb_array_manager.models.benchmark_result import BenchmarkResult
@@ -108,6 +108,10 @@ class DeviceScanThread(QThread):
     scan_failed = Signal(str)
 
     def run(self) -> None:
+        with bind_operation("inventory.refresh"):
+            self._scan()
+
+    def _scan(self) -> None:
         log_event("Inventory worker", "Started read-only device scan.")
         try:
             devices = detect_usb_storage_devices()
@@ -162,6 +166,10 @@ class BenchmarkThread(QThread):
         self._cancel_event.set()
 
     def run(self) -> None:
+        with bind_operation("benchmark", slot=self._slot):
+            self._benchmark()
+
+    def _benchmark(self) -> None:
         log_event("Benchmark worker", f"Started: slot={self._slot}; target={self._device!r}; settings={self._settings!r}; random_4k={self._include_random_4k}")
         try:
             target = HostWriteTarget(self._device)
@@ -204,6 +212,7 @@ class VhdxProbeThread(QThread):
         super().__init__(parent)
         self._device = device
         self._performance = performance
+        self.operation_id = None
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -211,6 +220,11 @@ class VhdxProbeThread(QThread):
         self._cancel_event.set()
 
     def run(self) -> None:
+        with bind_operation("vhdx.performance" if self._performance else "vhdx.probe",
+                            slot=self._device.slot, operation_id=self.operation_id):
+            self._run_probe()
+
+    def _run_probe(self) -> None:
         log_event("VHDX probe worker", f"Started: performance={self._performance}; target={self._device!r}")
         try:
             result = probe_vhdx_backend(
@@ -1509,7 +1523,9 @@ class MainWindow(QMainWindow):
 
     def _launch_vhdx_thread(self, device: StorageDevice, performance: bool) -> bool:
         try:
-            self._active_probe_receipt = self._probe_cleanup_gate.begin(device, performance)
+            with bind_operation("vhdx.performance" if performance else "vhdx.probe",
+                                slot=device.slot) as operation_id:
+                self._active_probe_receipt = self._probe_cleanup_gate.begin(device, performance)
         except Exception as error:
             self._log("VHDX cleanup authorization", str(error))
             QMessageBox.warning(self, "VHDX probe blocked", str(error))
@@ -1519,6 +1535,7 @@ class MainWindow(QMainWindow):
         self._selected_backend_name = self._vhdx_backend.name
         self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
         self._vhdx_thread = VhdxProbeThread(device, performance, self)
+        self._vhdx_thread.operation_id = operation_id
         self._vhdx_thread.probe_finished.connect(self._vhdx_probe_finished)
         self._vhdx_thread.probe_failed.connect(self._vhdx_probe_failed)
         self._vhdx_thread.diagnostic.connect(
@@ -1532,7 +1549,10 @@ class MainWindow(QMainWindow):
 
     def _vhdx_probe_finished(self, result: VhdxProbeResult) -> None:
         try:
-            self._probe_cleanup_gate.complete(self._active_probe_receipt, result)
+            worker = self._vhdx_thread
+            with bind_operation("vhdx.performance" if getattr(worker, "_performance", False) else "vhdx.probe",
+                                slot=result.slot, operation_id=getattr(worker, "operation_id", None)):
+                self._probe_cleanup_gate.complete(self._active_probe_receipt, result)
         except ProbeCleanupBlocked as error:
             self._log("VHDX cleanup persistence", str(error))
             QMessageBox.warning(self, "VHDX cleanup state blocked", str(error))
@@ -1763,7 +1783,8 @@ class MainWindow(QMainWindow):
         if self._probe_cleanup_blocked():
             return
         try:
-            tokens = self._probe_cleanup_gate.begin_together(devices)
+            with bind_operation("vhdx.together") as operation_id:
+                tokens = self._probe_cleanup_gate.begin_together(devices)
         except Exception as error:
             self._log("Four-member cleanup authorization", str(error))
             QMessageBox.warning(self, "Four-member validation blocked", str(error))
@@ -1773,6 +1794,7 @@ class MainWindow(QMainWindow):
         self._selected_backend_name = self._vhdx_backend.name
         self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
         self._together_thread = VhdxTogetherThread(devices, self)
+        self._together_thread.operation_id = operation_id
         gate = self._probe_cleanup_gate
         self._together_thread.receipt_callback = lambda member: gate.update_together(tokens, member)
         self._together_thread.saved_plan = self._saved_raid10_plan
@@ -1794,7 +1816,8 @@ class MainWindow(QMainWindow):
         devices = self._together_thread.devices if self._together_thread is not None else ()
         plan = getattr(self._together_thread, "saved_plan", None)
         try:
-            self._probe_cleanup_gate.complete_together(self._active_together_receipts, result)
+            with bind_operation("vhdx.together", operation_id=getattr(self._together_thread, "operation_id", None)):
+                self._probe_cleanup_gate.complete_together(self._active_together_receipts, result)
         except Exception as error:
             # Never publish READY before the cleanup outcome is durably saved.
             self._together_cleanup_blocker = f"Four-member cleanup outcome could not be saved: {error}"

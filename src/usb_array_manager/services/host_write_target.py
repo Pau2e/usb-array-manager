@@ -12,7 +12,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from usb_array_manager.services.application_logging import logged_operation, run_logged
+from usb_array_manager.services.application_logging import logged_operation, run_logged, safety_failure
 
 from usb_array_manager.models.storage_device import StorageDevice
 from usb_array_manager.services.benchmark import BenchmarkSafetyError
@@ -111,6 +111,7 @@ class HostWriteTarget:
         self.root = Path(self.volume.identity)
 
     @logged_operation
+    @safety_failure("write_target_revalidation_failed", precondition="host_write_target")
     def revalidate(self) -> None:
         try:
             devices = detect_usb_storage_devices()

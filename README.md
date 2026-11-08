@@ -3,6 +3,63 @@
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.
 
+## Version 0.8.2 — Runtime diagnostics
+
+Run a diagnostic from PowerShell with Python 3.12:
+
+    py -3.12 -m usb_array_manager.diagnostics summary
+
+An editable or regular installation also provides the equivalent
+`usb-array-diagnostics summary` command. Use the module invocation when the
+Python Scripts directory is outside PATH.
+
+| Command | Observations |
+| --- | --- |
+| `inventory` | Current Windows USB inventory and device count |
+| `identity` | Saved-to-current slot evidence, matches, conflicts and ambiguous slots |
+| `health` | Device and volume health, Windows evidence and host preparation status |
+| `cleanup` | Persisted cleanup gate, outcomes by receipt, latest recorded VHDX measurements per slot |
+| `backend` | Backend assessments, host readiness, capacity checks, production gate and current production file observations |
+| `state` | Validation of the five PC state documents with the application's own readers |
+| `summary` | State, cleanup and readiness in one observation |
+
+Each valid command writes one JSON response to stdout. Exit codes are 0 for a
+completed observation, 1 for a diagnostic execution error, and 2 for an invalid
+command. Inspect `data` for domain outcomes such as `BLOCKED`, `PARTIAL` or
+`INVALID`. The envelope includes the session ID, operation ID, application
+version, available checkout revision, and paths to the matching log parts.
+Use `logs.error` to detect an unavailable log sink.
+[Diagnostic JSON schema](docs/diagnostics-v1.schema.json)
+
+The GUI and CLI store rotating UTF-8 text logs and append-only JSONL parts under
+`%USERPROFILE%\Documents\USBArrayManager\logs`. Each launch creates a unique
+session. Default part size is 10 MiB; complete events stay on one line and old
+parts are retained. Filter JSONL by `session_id` and `operation_id`. The
+`diagnostic_result` event contains the CLI's data, so its observation can also
+be read after the process exits. Nested service spans identify their service in
+`details.service`. Probe and four-member validation IDs span GUI authorization,
+worker and cleanup recording. Tracebacks accompany exceptions, and returned
+probe failures carry their domain status and cleanup outcome.
+[Event JSON schema](docs/events-v1.schema.json)
+
+Safety event types include `identity_conflict`, `cleanup_unresolved`,
+`write_target_revalidation_failed`, `detach_ownership_failed`,
+`production_authorization_blocked`, `state_revision_conflict` and
+`unexpected_device_state`. Their IDs describe observations of existing checks.
+
+| Risk class | Execution rule in v0.8.2 |
+| --- | --- |
+| `READ_ONLY` | The seven diagnostic commands may run automatically. Their output and logs are PC diagnostics. |
+| `DISPOSABLE_WRITE` | Existing temporary storage tests use their own confirmed, bounded objects. The diagnostics interface exposes zero write commands. |
+| `REAL_STORAGE_MUTATION` | Existing reviewed GUI workflows require human authorization. Diagnostic output never authorizes a mutation. |
+
+The CLI observes each PC document once per command using a read-only snapshot.
+Documents can be observed at different instants. A CLI process has its own
+session, so distinguish saved validation or a recorded production `READY` from
+current file observations and the GUI's in-memory four-member proof. The
+`inventory`, `identity`, `health`, `backend` and `summary` commands use a fresh
+Windows inventory. Reading `cleanup` and `state` requires only PC metadata.
+
 ## Version 0.8.1 — Production VHDX files
 
 **Temporary cleanup fix (2026-11-06):** temporary probes now use the stable

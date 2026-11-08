@@ -444,7 +444,7 @@ foreach($path in $protected){
             raise ProductionError("Host/exclusion safety evidence is unproven.")
 
     def _open_image(self, path, *, info_only=False):
-        params = OpenParameters(2, OpenV2(info_only, False, Guid()))
+        params = OpenParameters(2, OpenV2(info_only, info_only, Guid()))
         handle = W.HANDLE()
         self._check(
             self.virtual.OpenVirtualDisk(

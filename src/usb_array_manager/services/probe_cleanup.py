@@ -5,7 +5,7 @@ import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime
 
-from usb_array_manager.services.application_logging import logged_operation
+from usb_array_manager.services.application_logging import logged_operation, safety_event
 
 from usb_array_manager.services.probe_cleanup_windows import ArtifactAbsenceReader
 from usb_array_manager.services.probe_recovery import ABSENT_LEGACY, validate_resolution
@@ -90,6 +90,11 @@ class ProbeCleanupGate:
                     "Previously observed cleanup records disappeared; resolution is unproven"
                 )
             pending = [r for r in records if r["state"] != "RESOLVED"]
+            for record in pending:
+                if record["id"] not in self._seen_pending:
+                    safety_event("cleanup_unresolved", slot=record["source"].get("slot"),
+                                 precondition="inspect_cleanup_journal", result="blocked",
+                                 cleanup=record["state"], details={"receipt_id": record["id"]})
             self._seen_pending.update(r["id"] for r in pending)
             if not pending:
                 return ""
@@ -104,11 +109,15 @@ class ProbeCleanupGate:
                 + "\n".join(details)
             )
         except Exception as error:  # noqa: BLE001 - unreadable authorization state must fail closed.
+            safety_event("cleanup_unresolved", precondition="trusted_cleanup_journal", result="blocked",
+                         cleanup="unproven", details={"exception": type(error).__name__})
             return f"Probe cleanup state unavailable; probes blocked: {error}"
 
     def require_clear(self):
         reason = self.block_reason()
         if reason:
+            safety_event("cleanup_unresolved", precondition="clear_cleanup_journal", result="blocked",
+                         cleanup="unproven", details={"reason": reason})
             raise ProbeCleanupBlocked(reason)
 
     @logged_operation
@@ -341,6 +350,12 @@ class ProbeCleanupGate:
                 data["probe_cleanup"] = journal
                 self.store.save(data)
                 self._seen_pending.difference_update(resolved)
+                for record in records.values():
+                    if record["state"] == "UNRESOLVED":
+                        safety_event("cleanup_unresolved", slot=record["source"]["slot"],
+                                     precondition="complete_together", result="blocked",
+                                     cleanup=record["result"]["cleanup_status"],
+                                     details={"receipt_id": record["id"]})
         except Exception as error:
             self._fault = f"Four-member cleanup outcome could not be persisted; probes blocked: {error}"
             raise ProbeCleanupBlocked(self._fault) from error
@@ -399,6 +414,10 @@ class ProbeCleanupGate:
                 self.store.save(data)
                 if record["state"] == "RESOLVED":
                     self._seen_pending.discard(token)
+                else:
+                    safety_event("cleanup_unresolved", slot=result.slot, precondition="complete_probe",
+                                 result="blocked", cleanup=result.cleanup_status,
+                                 details={"receipt_id": token})
         except Exception as error:
             # The durable RUNNING marker remains after failed completion writes.
             self._fault = (
@@ -532,6 +551,9 @@ $physical=@(Get-PhysicalDisk -ErrorAction Stop | ForEach-Object { [string]$_.Uni
                 try:
                     self._reconcile_record(record, reader, runner, progress)
                 except Exception as error:
+                    safety_event("cleanup_unresolved", slot=record["source"].get("slot"),
+                                 precondition="prove_cleanup_absence", result="blocked",
+                                 cleanup=record["state"], details={"receipt_id": record["id"]})
                     if isinstance(error, ProbeCleanupBlocked) and error.details:
                         raise
                     raise ProbeCleanupBlocked(

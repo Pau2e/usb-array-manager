@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "USB Array Manager diagnostic response v1",
+  "type": "object",
+  "required": ["schema_version", "app_version", "timestamp", "command", "risk", "session_id", "operation_id", "git_revision", "logs", "ok", "data", "error"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "app_version": {"type": "string"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "command": {"enum": ["inventory", "identity", "health", "cleanup", "backend", "state", "summary", null]},
+    "risk": {"enum": ["READ_ONLY", null]},
+    "session_id": {"type": ["string", "null"]},
+    "operation_id": {"type": ["string", "null"]},
+    "git_revision": {"type": ["string", "null"], "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"},
+    "logs": {
+      "type": ["object", "null"],
+      "required": ["text", "events", "error"],
+      "properties": {"text": {"type": ["string", "null"]}, "events": {"type": ["string", "null"]}, "error": {"type": ["string", "null"]}}
+    },
+    "ok": {"type": "boolean"},
+    "data": {"type": ["object", "null"]},
+    "error": {"type": ["object", "null"], "required": ["type", "message"],
+              "properties": {"type": {"type": "string"}, "message": {"type": "string"}}}
+  },
+  "allOf": [
+    {"if": {"properties": {"ok": {"const": true}}},
+     "then": {"properties": {"command": {"type": "string"}, "risk": {"const": "READ_ONLY"},
+                             "session_id": {"type": "string"}, "operation_id": {"type": "string"}, "logs": {"type": "object"},
+                             "data": {"type": "object"}, "error": {"type": "null"}}},
+     "else": {"properties": {"data": {"type": "null"}, "error": {"type": "object"}}}},
+    {"if": {"properties": {"command": {"const": "inventory"}}}, "then": {"properties": {"data": {"required": ["count", "devices", "source"]}}}},
+    {"if": {"properties": {"command": {"const": "identity"}}}, "then": {"properties": {"data": {"required": ["slots", "ambiguous_slots"]}}}},
+    {"if": {"properties": {"command": {"const": "health"}}}, "then": {"properties": {"data": {"required": ["devices"]}}}},
+    {"if": {"properties": {"command": {"const": "cleanup"}}}, "then": {"properties": {"data": {"required": ["status", "blocked", "reason"]}}}},
+    {"if": {"properties": {"command": {"const": "backend"}}}, "then": {"properties": {"data": {"required": ["source", "current_session_four_member_proof", "assessments", "checks", "host_preparation", "production_gate"]}}}},
+    {"if": {"properties": {"command": {"const": "state"}}}, "then": {"properties": {"data": {"required": ["status", "files", "snapshot_scope"]}}}},
+    {"if": {"properties": {"command": {"const": "summary"}}}, "then": {"properties": {"data": {"required": ["status", "state", "cleanup", "backend", "storage_mutation_authorized"],
+                                                                    "properties": {"storage_mutation_authorized": {"const": false}}}}}}
+  ]
+}

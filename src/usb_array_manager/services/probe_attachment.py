@@ -12,7 +12,7 @@ import re
 import uuid
 from ctypes import wintypes as W
 
-from usb_array_manager.services.application_logging import logged_operation
+from usb_array_manager.services.application_logging import logged_operation, safety_event, safety_failure
 
 from usb_array_manager.services.vhdx_write_target import IDENTITY_FIELDS, VHDX_IMAGE_ID_KIND
 
@@ -165,6 +165,7 @@ class ProbeAttachment:
             self.evidence = self._read_mapping(expected)
 
     @logged_operation
+    @safety_failure("write_target_revalidation_failed", precondition="retained_vhdx_attachment")
     def revalidate(self):
         """Prove the retained attachment again without changing its receipt."""
         if self.evidence is None:
@@ -176,22 +177,32 @@ class ProbeAttachment:
 
     @logged_operation
     def detach(self):
-        if self.evidence is None:
-            raise AttachmentOwnershipError(
-                "No proven attachment receipt; detach is forbidden"
-            )
-        with self.owner.guard():
-            current = self._read_mapping(self.evidence)
-            # Final native check after provider enumeration. Dispatch uses this
-            # retained handle, never a newly selected path or cached disk number.
-            self._assert_native(current)
-            self.native._check(
-                self.native.virtual.DetachVirtualDisk(self.handle, 0, 0),
-                "Detach exact owned probe attachment",
-            )
-            # Windows can return success while an image remains attached. Do not
-            # authorize deletion until that same native object is proven absent.
-            self._assert_native(current, attached=False)
+        stage = "verify_detach_ownership"
+        try:
+            if self.evidence is None:
+                raise AttachmentOwnershipError(
+                    "No proven attachment receipt; detach is forbidden"
+                )
+            with self.owner.guard():
+                current = self._read_mapping(self.evidence)
+                # Final native check after provider enumeration. Dispatch uses this
+                # retained handle, never a newly selected path or cached disk number.
+                self._assert_native(current)
+                stage = "dispatch_detach"
+                self.native._check(
+                    self.native.virtual.DetachVirtualDisk(self.handle, 0, 0),
+                    "Detach exact owned probe attachment",
+                )
+                # A successful return is insufficient until the original image
+                # has also been proven detached using its retained handle.
+                stage = "verify_detached"
+                self._assert_native(current, attached=False)
+        except Exception:
+            before_dispatch = stage == "verify_detach_ownership"
+            safety_event("detach_ownership_failed" if before_dispatch else "unexpected_device_state",
+                         precondition=stage, result="blocked" if before_dispatch else "unproven",
+                         cleanup="unproven", details={"path": self.path})
+            raise
 
     def close(self):
         if self.handle is not None:

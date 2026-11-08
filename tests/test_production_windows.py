@@ -227,9 +227,9 @@ function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) proc
     def test_frozen_probe_backend_and_formatting_sources_unchanged(self):
         root = Path(__file__).resolve().parents[1] / "src/usb_array_manager/services"
         expected = {
-            # Verified Windows GPT initialization may yield an MSR. The only
-            # format target is the new Basic Data partition on the owned VHDX.
-            "vhdx_probe.py": "C64420920BA615854B46B56A724CDE65A3634602F17B6A4EFB06FFC127659155",
+            # v0.8.2 adds observation decorators to two existing VHDX guards.
+            # Their checks and all storage commands retain their v0.8.1 bodies.
+            "vhdx_probe.py": "750A91301FB4123B0B22CB294A7C64C1A960242DDB410EB6BFAC7B5D3A3E6192",
             # Simultaneous native detach ownership and durable member receipts.
             # Creation, 8192 MiB sizing and CanPool behavior remain pinned.
             "vhdx_together.py": "41E0D9921D77F65283C13D6CA684801538DCB8142F3B30E0FC8CA7E446B06892",
