@@ -27,6 +27,36 @@ def git_revision() -> str | None:
             return revision
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    return _checkout_revision(root)
+
+
+def _checkout_revision(root: Path) -> str | None:
+    """Read local checkout metadata when a desktop launch cannot run Git."""
+    directory = root / ".git"
+    try:
+        head = (directory / "HEAD").read_text(encoding="ascii").strip()
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+            return head
+        if not head.startswith("ref: "):
+            return None
+        reference = head[5:]
+        if not re.fullmatch(r"refs/[A-Za-z0-9_./-]+", reference):
+            return None
+        target = (directory / reference).resolve()
+        if not target.is_relative_to(directory.resolve()):
+            return None
+        try:
+            revision = target.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            revision = None
+            for line in (directory / "packed-refs").read_text(encoding="ascii").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == reference:
+                    revision = parts[0]
+        if revision and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+            return revision
+    except (OSError, UnicodeError, ValueError):
+        pass
     return None
 
 

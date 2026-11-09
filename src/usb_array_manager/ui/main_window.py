@@ -473,7 +473,8 @@ class MainWindow(QMainWindow):
         self._scan_thread = DeviceScanThread(self)
         epoch = self._inventory_epoch
         service = self._production_service
-        self._scan_thread.production_observer = lambda: observe_production_files(service.manifest, service.runner_factory)
+        previous = self._last_production_observation
+        self._scan_thread.production_observer = lambda: observe_production_files(service.manifest, service.runner_factory, previous=previous)
         self._scan_thread.scan_succeeded.connect(lambda result: self._inventory_scan_completed(result, epoch, background))
         self._scan_thread.scan_failed.connect(lambda message: self._inventory_scan_failed(message, epoch, background))
         self._scan_thread.finished.connect(self._scan_finished)
@@ -2592,6 +2593,9 @@ class MainWindow(QMainWindow):
                 self._benchmarks_tab.status.setText("Read-only cleanup inspection is finishing; no files are being deleted.")
             elif self._connection_thread is not None or self._connection_review_active:
                 self._status.setText("Waiting for drive connection review to finish…")
+            elif scan_running and not self._storage_job_active():
+                self._status.setText("Waiting for the read-only inventory check to finish…")
+                self._benchmarks_tab.status.setText("The inventory check is finishing.")
             else:
                 self._status.setText("Waiting for production verification/detach; persistent files will be retained…" if self._production_thread else "Waiting for host preparation to finish safely…" if self._host_thread else "Finishing safely and deleting temporary files…")
                 self._benchmarks_tab.status.setText(
