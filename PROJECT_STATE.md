@@ -15,8 +15,16 @@ suite passed 887 tests, followed by 20 focused tests after legacy normalization,
 including the additional legacy compatibility case.
 Read-only operations inspection preserved the existing PC JSON hashes.
 
-Live mutation acceptance and the dedicated human-reviewed recovery interface
-remain follow-up work. Interrupted receipts remain pending until reviewed.
+Live new-production-generation acceptance passed with user GUI confirmation on
+2026-11-09 at 23:52:56 Bangkok time. All four 26 GiB images were created, verified
+with CanPool=True and detached cleanly. The previous manifest is preserved.
+The latest read-only inspection proves all four files are owned and detached.
+Cleanup has 105 RESOLVED records and zero pending entries. Session shutdown
+completed normally at 00:16:03 on 2026-11-10 with exit code 0.
+
+Live Host Preparation formatting acceptance and the dedicated human-reviewed
+pending-receipt resolution interface remain follow-up work.
+Interrupted receipts remain pending until reviewed.
 
 The GUI now offers a human-reviewed new generation when all previous production
 files are absent. It preserves the complete predecessor manifest and digest,
