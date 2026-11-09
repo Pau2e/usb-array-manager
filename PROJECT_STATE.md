@@ -10,11 +10,20 @@ through read-only diagnostics. Host formatting has an additional post-persistenc
 inventory check. Production verification binds authorization to the manifest
 digest displayed during confirmation. See the [development report](docs/v0.8.3-report.md).
 
-Verification on 2026-11-09 passed all 871 tests, including 10 receipt regressions.
+Verification on 2026-11-09 covers all 888 discovered tests. The new-set full
+suite passed 887 tests, followed by 20 focused tests after legacy normalization,
+including the additional legacy compatibility case.
 Read-only operations inspection preserved the existing PC JSON hashes.
 
 Live mutation acceptance and the dedicated human-reviewed recovery interface
 remain follow-up work. Interrupted receipts remain pending until reviewed.
+
+The GUI now offers a human-reviewed new generation when all previous production
+files are absent. It preserves the complete predecessor manifest and digest,
+uses distinct generation filenames, repeats host/absence/collision checks and
+calls the existing creation/verification/detach workflow after typed confirmation.
+Historical key formatting is normalized without dropping strong identity fields.
+Normal shutdown has explicit stages and an event-loop integration test.
 
 ### v0.8.2 checkpoint
 

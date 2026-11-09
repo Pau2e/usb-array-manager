@@ -1,3 +1,7 @@
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +14,75 @@ from usb_array_manager.ui.main_window import MainWindow
 
 
 class RuntimeLogReviewTests(unittest.TestCase):
+    def test_real_event_loop_closes_after_scan_and_flushes_shutdown_receipt(self):
+        script = r"""
+import sys, time, threading
+from pathlib import Path
+from unittest.mock import patch
+from PySide6.QtCore import QTimer
+from usb_array_manager import app
+from usb_array_manager.ui import main_window as ui
+from usb_array_manager.services.slot_store import SlotStore
+from usb_array_manager.services.benchmark_store import BenchmarkStore
+from usb_array_manager.services.raid10_plan_store import Raid10PlanStore
+root = Path(sys.argv[1])
+started = threading.Event()
+def scan():
+    started.set()
+    time.sleep(0.4)
+    return []
+def make_window():
+    window = ui.MainWindow()
+    def close_during_scan():
+        if started.is_set():
+            window.close()
+        else:
+            QTimer.singleShot(10, close_during_scan)
+    QTimer.singleShot(10, close_during_scan)
+    return window
+with (
+    patch.object(app, 'default_slot_config_path', return_value=root / 'slots.json'),
+    patch.object(ui, 'SlotStore', return_value=SlotStore(root / 'slots.json')),
+    patch.object(ui, 'BenchmarkStore', return_value=BenchmarkStore(root / 'benchmarks.json')),
+    patch.object(ui, 'Raid10PlanStore', return_value=Raid10PlanStore(root / 'plan.json')),
+    patch.object(ui, 'detect_usb_storage_devices', side_effect=scan),
+    patch.object(app, 'MainWindow', side_effect=make_window),
+):
+    raise SystemExit(app.main())
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            env["PYTHONPATH"] = str(Path("src").resolve())
+            result = subprocess.run(
+                [sys.executable, "-c", script, folder],
+                env=env,
+                capture_output=True,
+                check=False,
+                timeout=20,
+            )
+            self.assertEqual(
+                result.returncode, 0, result.stderr.decode(errors="replace")
+            )
+            rows = [
+                json.loads(line)
+                for path in (Path(folder) / "logs").glob("*.jsonl")
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+            stages = [(r["event_type"], r["result"]) for r in rows]
+            for stage in [
+                ("application_close", "deferred"),
+                ("application_close", "accepted"),
+                ("application_shutdown", "event_loop_quitting"),
+                ("application_shutdown", "event_loop_exited"),
+                ("session_ended", "closed"),
+            ]:
+                self.assertIn(stage, stages)
+            self.assertLess(
+                stages.index(("application_close", "deferred")),
+                stages.index(("application_close", "accepted")),
+            )
+            self.assertEqual(stages[-1], ("session_ended", "closed"))
+
     def test_repeated_missing_file_still_checked_and_changed_target_logged(self):
         member = {
             "path": "example.vhdx",

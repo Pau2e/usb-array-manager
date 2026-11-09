@@ -93,7 +93,7 @@ def ps_quote(value):
 
 def image_path(path):
     if not re.fullmatch(
-        r"\\\\\?\\Volume\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}\\USBArrayManager\\slot[1-4]\.vhdx",
+        r"\\\\\?\\Volume\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}\\USBArrayManager\\slot[1-4](?:-[0-9a-f]{32})?\.vhdx",
         str(path),
     ):
         raise ProductionError(

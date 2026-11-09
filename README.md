@@ -18,6 +18,16 @@ with the existing text and JSONL logs. Pending receipts require manual review.
 See the [v0.8.3 development report](docs/v0.8.3-report.md) for the lifecycle,
 validation and remaining recovery-interface work.
 
+When every previously recorded production file is missing, open the application
+as administrator and run the current-session four-member 8 GiB validation.
+In **Production VHDX files**, inspect the files and choose
+**Review new production set (keep history)**. Review the four current hosts,
+capacity and new paths, then type `START NEW PRODUCTION SET` to authorize creation,
+temporary verification attachment and session-owned detach. Cancel remains the
+default action. The previous manifest is retained with its digest inside the
+new manifest. New filenames use `slotN-<generation>.vhdx` on the proven Volume GUID.
+Existing files, changed evidence, collisions or pending mutations block this flow.
+
 ## Version 0.8.2 — Runtime diagnostics
 
 Run a diagnostic from PowerShell with Python 3.12:

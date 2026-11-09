@@ -161,6 +161,8 @@ def controlled_mutation(function):
             ProcessFileLock(journal.path.with_suffix(".operation.lock")),
         ):
             data = journal.load()
+            if identifier in data["operations"]:
+                raise StateError("Operation ID already has a receipt; review before starting another operation.")
             # Host formatting cannot proceed after any unproven earlier write.
             # Production resume/verification retains its exact owned-manifest gates.
             if any(

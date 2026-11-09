@@ -51,6 +51,7 @@ def _operation_id():
 def operation_metadata():
     """Metadata shared by durable write receipts and diagnostic events."""
     return {"session_id": _session.session_id if _session else _service_session_id,
+            "operation_id": _operation_id(),
             "app_version": __version__, "git_revision": _session.git_revision if _session else None}
 
 

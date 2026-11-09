@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager import __version__
-from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception
+from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception, safety_event
 from usb_array_manager.services.production_vhdx import ProductionManifest, ProductionVhdxService
 from usb_array_manager.ui.production_vhdx import ProductionWorker, ProductionConfirmationDialog
 from usb_array_manager.models.benchmark_result import BenchmarkResult
@@ -369,6 +369,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.host_preparation.connection_requested.connect(self._review_host_connection)
         self._backend_tab.host_preparation.validation_requested.connect(self._start_host_validation)
         self._backend_tab.production_vhdx.review_requested.connect(self._review_production_creation)
+        self._backend_tab.production_vhdx.new_set_requested.connect(self._review_new_production_set)
         self._backend_tab.production_vhdx.resume_requested.connect(self._review_production_resume)
         self._backend_tab.production_vhdx.inspect_requested.connect(self._inspect_production_files)
         self._backend_tab.production_vhdx.verify_requested.connect(self._review_production_verification)
@@ -1169,6 +1170,9 @@ class MainWindow(QMainWindow):
     def _review_production_resume(self):
         self._start_production_worker("review_resume", self._production_service.review_resume)
 
+    def _review_new_production_set(self):
+        self._start_production_worker("review_new_set", self._production_service.review_new_set)
+
     def _inspect_production_files(self):
         self._start_production_worker("inspect", self._production_service.inspect)
 
@@ -1192,7 +1196,7 @@ class MainWindow(QMainWindow):
 
     def _production_completed(self, result):
         operation = self._production_thread.operation
-        if operation in {"review", "review_resume"}:
+        if operation in {"review", "review_resume", "review_new_set"}:
             self._pending_production_review = result
             return
         snapshot = result
@@ -2571,8 +2575,10 @@ class MainWindow(QMainWindow):
         self._native_filter_installed = False
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        log_event("Application", f"Close requested; active storage worker={self._storage_job_active()}")
         scan_running = self._scan_thread is not None and self._scan_thread.isRunning()
+        log_event("Application", f"Close requested; active storage worker={self._storage_job_active()}; inventory scan={scan_running}")
+        safety_event("application_close", result="requested",
+                     details={"storage_worker": self._storage_job_active(), "inventory_scan": scan_running})
         if scan_running or self._storage_job_active():
             self._closing = True
             self._device_change_timer.stop()
@@ -2602,8 +2608,11 @@ class MainWindow(QMainWindow):
                     "Finishing safely and deleting temporary files…"
                 )
             event.ignore()
+            safety_event("application_close", result="deferred",
+                         details={"storage_worker": self._storage_job_active(), "inventory_scan": scan_running})
             return
         self._remove_native_event_filter()
+        safety_event("application_close", result="accepted")
         event.accept()
 
 

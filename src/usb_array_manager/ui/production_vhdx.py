@@ -25,6 +25,9 @@ from usb_array_manager.services.production_vhdx import (
     ProductionConfirmation,
     ProductionResumeConfirmation,
     ProductionResumeReview,
+    NEW_SET_PHRASE,
+    ProductionNewSetReview,
+    ProductionNewSetConfirmation,
 )
 
 
@@ -71,11 +74,12 @@ class ProductionConfirmationDialog(QDialog):
         if verification:
             review = (str(review) + "\n\nConfirmation authorizes temporary attachment of the four proven owned files, identity/CanPool verification and detach of session-owned attachments. Persistent files are retained.")
         self.resume = isinstance(review, ProductionResumeReview)
+        self.new_set = isinstance(review, ProductionNewSetReview)
         self.required_phrase = (
-            RESUME_PHRASE if self.resume else VERIFY_PHRASE if verification else PHRASE
+            NEW_SET_PHRASE if self.new_set else RESUME_PHRASE if self.resume else VERIFY_PHRASE if verification else PHRASE
         )
         self.setWindowTitle(
-            "Resume production VHDX creation"
+            "Start a new production set" if self.new_set else "Resume production VHDX creation"
             if self.resume
             else "Verify owned production VHDXs"
             if verification
@@ -84,7 +88,7 @@ class ProductionConfirmationDialog(QDialog):
         self.resize(760, 620)
         layout = QVBoxLayout(self)
         warning = QLabel(
-            "Preserves all proven existing files. Creates ONLY reviewed missing members, then verifies and detaches all four."
+            "Keeps the old manifest in history and creates four new generation paths." if self.new_set else "Preserves all proven existing files. Creates ONLY reviewed missing members, then verifies and detaches all four."
             if self.resume
             else "Temporarily attach and verify four owned production VHDXs, then detach them."
             if verification
@@ -105,7 +109,7 @@ class ProductionConfirmationDialog(QDialog):
         layout.addWidget(self.phrase)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.execute_button = buttons.addButton(
-            "Resume missing production files"
+            "Create new production set" if self.new_set else "Resume missing production files"
             if self.resume
             else "Verify owned files"
             if verification
@@ -124,12 +128,13 @@ class ProductionConfirmationDialog(QDialog):
 
     def confirmation(self):
         return (
-            ProductionResumeConfirmation if self.resume else ProductionConfirmation
+            ProductionNewSetConfirmation if self.new_set else ProductionResumeConfirmation if self.resume else ProductionConfirmation
         )(self.review, self.phrase.text())
 
 
 class ProductionVhdxPage(QWidget):
     review_requested = Signal()
+    new_set_requested = Signal()
     resume_requested = Signal()
     inspect_requested = Signal()
     verify_requested = Signal()
@@ -168,18 +173,21 @@ class ProductionVhdxPage(QWidget):
         self.resume_button = QPushButton("Resume production VHDX creation…")
         self.inspect_button = QPushButton("Inspect production files (read-only)")
         self.verify_button = QPushButton("Review owned production verification…")
+        self.new_set_button = QPushButton("Review new production set (keep history)…")
         for index, button in enumerate(
             (
                 self.create_button,
                 self.resume_button,
                 self.inspect_button,
                 self.verify_button,
+                self.new_set_button,
             )
         ):
             actions.addWidget(button, index // 2, index % 2)
         layout.addLayout(actions)
         self.create_button.clicked.connect(self.review_requested.emit)
         self.resume_button.clicked.connect(self.resume_requested.emit)
+        self.new_set_button.clicked.connect(self.new_set_requested.emit)
         self.inspect_button.clicked.connect(self.inspect_requested.emit)
         self.verify_button.clicked.connect(self.verify_requested.emit)
         self.progress = QLabel(
@@ -233,6 +241,9 @@ class ProductionVhdxPage(QWidget):
         )
         manifest = value.get("manifest", {})
         lines = [value.get("message", "")]
+        if manifest.get("previous_manifest"):
+            lines.append("Previous generation retained in manifest history: "
+                         + str(manifest["previous_manifest"].get("generation")))
         for slot, member in sorted(manifest.get("members", {}).items()):
             observation = (value.get("file_observations") or {}).get(slot)
             recorded = bool(member.get("ownership") and member.get("created_at"))
@@ -275,6 +286,7 @@ class ProductionVhdxPage(QWidget):
             {
                 "review": "Rechecking hosts, recalculating size and checking all four collisions…",
                 "review_resume": "Re-proving existing file ownership, missing targets and common size for resume…",
+                "review_new_set": "Checking previous paths, history and new generation targets…",
                 "resume": "Resuming ONLY missing production files… existing members are preserved.",
                 "create": "Creating production VHDX files… persistent results are retained on failure.",
                 "inspect": "Inspecting manifest, hosts and file identities (read-only)…",
@@ -284,6 +296,10 @@ class ProductionVhdxPage(QWidget):
 
     def _update(self):
         available = not (self._busy or self._scanning)
+        self.new_set_button.setEnabled(
+            available and self._eligible and bool(self.snapshot.get("manifest"))
+            and (not self.snapshot.get("inspection_complete", False) or not self.snapshot.get("created"))
+        )
         self.create_button.setEnabled(
             available and self._eligible and self.snapshot["state"] == "NOT CREATED"
         )

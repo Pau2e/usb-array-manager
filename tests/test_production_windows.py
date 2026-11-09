@@ -148,6 +148,11 @@ class NativeProductionAdapterTests(unittest.TestCase):
         self,
     ):
         self.assertEqual(str(image_path(PATH)), PATH)
+        generated = PATH.replace(".vhdx", "-" + "a" * 32 + ".vhdx")
+        self.assertEqual(str(image_path(generated)), generated)
+        for suffix in ("-short", "-../foreign", "-" + "A" * 32):
+            with self.assertRaises(ProductionError):
+                image_path(PATH.replace(".vhdx", suffix + ".vhdx"))
         for path in (
             r"J:\USBArrayManager\slot1.vhdx",
             r"\\server\share\slot1.vhdx",
