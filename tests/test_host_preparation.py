@@ -78,7 +78,7 @@ class HostPreparationTests(unittest.TestCase):
             guid="\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\",
             letter="Z:",
         )
-        self.detector = Mock(side_effect=[[self.before], [self.after]])
+        self.detector = Mock(side_effect=[[self.before], [self.before], [self.after]])
         self.service = HostPreparationService(
             self.slots,
             self.store,
@@ -276,9 +276,9 @@ class HostPreparationTests(unittest.TestCase):
         )
 
     def test_same_guid_is_requeried_not_assumed(self):
-        self.detector.side_effect = [[self.before], [member(filesystem="NTFS")]]
+        self.detector.side_effect = [[self.before], [self.before], [member(filesystem="NTFS")]]
         result = self.service.prepare(self.confirmation)
-        self.assertEqual(self.detector.call_count, 2)
+        self.assertEqual(self.detector.call_count, 3)
         self.assertEqual(result.host_volumes[0].filesystem, "NTFS")
 
     def test_format_failure_stops_single_member_and_requires_review(self):
@@ -286,14 +286,14 @@ class HostPreparationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.service.prepare(self.confirmation)
         self.assertEqual(self.store.load()["members"]["1"]["status"], "FAILED")
-        self.assertEqual(self.detector.call_count, 1)
+        self.assertEqual(self.detector.call_count, 2)
         with self.assertRaises(PreparationError):
             self.service.prepare(self.confirmation)
         self.assertEqual(self.formatter.format.call_count, 1)
         self.assertEqual(set(self.store.load()["members"]), {"1"})
 
     def test_rediscovery_failure_retries_queries_only_never_format(self):
-        self.detector.side_effect = [[self.before]] + [[]] * 5
+        self.detector.side_effect = [[self.before], [self.before]] + [[]] * 5
         with self.assertRaises(PreparationError):
             self.service.prepare(self.confirmation)
         self.assertEqual(self.formatter.format.call_count, 1)
@@ -306,7 +306,7 @@ class HostPreparationTests(unittest.TestCase):
         self.assertEqual(self.service.status(1, [self.after])[0], "NEEDS REVIEW")
 
     def test_unhealthy_or_ambiguous_new_volume_is_not_prepared(self):
-        self.detector.side_effect = [[self.before]] + [
+        self.detector.side_effect = [[self.before], [self.before]] + [
             [
                 replace(
                     self.after,
@@ -703,7 +703,7 @@ class PreparationWindowTests(unittest.TestCase):
         self.service = HostPreparationService(
             self.window._slot_store,
             PreparationStore(self.root / "host-preparation-ui.json"),
-            detector=Mock(side_effect=[[self.before], [self.after]]),
+            detector=Mock(side_effect=[[self.before], [self.before], [self.after]]),
             formatter=self.formatter,
             elevated=lambda: True,
             protected=(),

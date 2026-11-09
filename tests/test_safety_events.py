@@ -103,6 +103,8 @@ class StructuredSafetyTests(unittest.TestCase):
 
     def test_production_gate_and_confirmation_explain_rejected_authorization(self):
         service = ProductionVhdxService(Mock(), Mock(), Mock(), Mock(), runner_factory=Mock(), detector=Mock())
+        service.preparation.store.path = self.root / "host_preparation.json"
+        service.manifest.load.return_value = None
         service.preparation.elevated.return_value = False
         allowed, _ = service.gate([])
         self.assertFalse(allowed)

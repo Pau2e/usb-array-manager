@@ -234,8 +234,9 @@ function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) proc
             # Creation, 8192 MiB sizing and CanPool behavior remain pinned.
             "vhdx_together.py": "41E0D9921D77F65283C13D6CA684801538DCB8142F3B30E0FC8CA7E446B06892",
             "raid_backend.py": "4B9E2E567AB9A90D4D1DA6D1F2FCB97531F1A2C721FD505B1D791AC666D69F8D",
-            "host_preparation.py": "C5F6099B4B5A354D88A0E78435447C9072E975B078B329354835C5D36274F576",
+            "host_preparation.py": "F13E0AF06AE42DB793BBE7C3880F6A47096A1FFB7411BA10B2C6BB5834F6BAF8",
         }
+        # v0.8.3 adds durable receipts, cleanup gating and final host reinspection.
         # Pin the reviewed source bytes, including the lifecycle and logging
         # boundaries; other backend/host-formatting checkpoints are unchanged.
         for name, sha in expected.items():

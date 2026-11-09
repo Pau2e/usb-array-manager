@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "usb-array-manager"
-version = "0.8.2"
+version = "0.8.3"
 description = "USB inventory, confirmed host preparation and persistent production VHDX verification"
 requires-python = ">=3.12"
 dependencies = [

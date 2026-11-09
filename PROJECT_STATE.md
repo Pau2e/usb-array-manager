@@ -2,7 +2,21 @@
 
 ## Current version
 
-**v0.8.2 — runtime diagnostics**
+**v0.8.3 — controlled write development checkpoint**
+
+Existing human-confirmed host and production services now persist operation
+intent/outcomes, enforce the temporary cleanup gate and expose pending receipts
+through read-only diagnostics. Host formatting has an additional post-persistence
+inventory check. Production verification binds authorization to the manifest
+digest displayed during confirmation. See the [development report](docs/v0.8.3-report.md).
+
+Verification on 2026-11-09 passed all 871 tests, including 10 receipt regressions.
+Read-only operations inspection preserved the existing PC JSON hashes.
+
+Live mutation acceptance and the dedicated human-reviewed recovery interface
+remain follow-up work. Interrupted receipts remain pending until reviewed.
+
+### v0.8.2 checkpoint
 
 The desktop and CLI now share versioned JSONL events and permanent rotating
 text logs. Seven read-only commands expose inventory, identity, health,
@@ -17,7 +31,8 @@ state documents retained their pre-check bytes. All four current hosts were
 PREPARED, the cleanup journal was clear, and the four production file
 observations required review. The standalone CLI has its own session evidence.
 
-The five v0.8.1 review findings below remain open. See the
+The three presentation findings below remain open. The first two safety gates
+were addressed as v0.8.3 write-path prerequisites. See the
 [v0.8.2 development report](docs/v0.8.2-report.md) for scope and validation.
 
 ### v0.8.1 checkpoint
@@ -30,8 +45,8 @@ The production manifest references four VHDX files missing at their saved paths.
 
 Open review findings, in priority order:
 
-1. Check the durable temporary cleanup journal before dispatching a host format.
-2. Enforce the same cleanup block on production review, creation and attachment.
+1. Addressed in v0.8.3 — check the durable temporary cleanup journal before dispatching a host format.
+2. Addressed in v0.8.3 — enforce the same cleanup block on production review, creation and attachment.
 3. Show post-format READY only after the corresponding validation receipt is saved.
 4. Offer NTFS connection review for eligible members in NEEDS REVIEW.
 5. Preserve the original NTFS Volume GUID failure when reporting a host recheck.

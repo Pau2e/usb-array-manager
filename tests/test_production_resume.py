@@ -242,7 +242,7 @@ class ProductionResumeTests(unittest.TestCase):
         with self.assertRaises(ProductionError):
             restarted.review_resume()
         self.assertEqual(self.mutations(), [])
-        result = restarted.verify_existing(VERIFY_PHRASE, data["generation"])
+        result = restarted.verify_existing(VERIFY_PHRASE, data["generation"], expected_manifest_digest=digest(self.domain.manifest.load()))
         self.assertEqual(result["state"], "READY")
         self.assertFalse(any(c[0] == "create" for c in self.mutations()))
         self.assertEqual(before, digest(self.domain.runner.files))

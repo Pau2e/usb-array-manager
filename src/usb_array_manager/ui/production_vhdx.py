@@ -68,6 +68,8 @@ class ProductionConfirmationDialog(QDialog):
     def __init__(self, review, parent=None, *, verification=False):
         super().__init__(parent)
         self.review = review
+        if verification:
+            review = (str(review) + "\n\nConfirmation authorizes temporary attachment of the four proven owned files, identity/CanPool verification and detach of session-owned attachments. Persistent files are retained.")
         self.resume = isinstance(review, ProductionResumeReview)
         self.required_phrase = (
             RESUME_PHRASE if self.resume else VERIFY_PHRASE if verification else PHRASE

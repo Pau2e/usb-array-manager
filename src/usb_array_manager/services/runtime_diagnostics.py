@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
+from usb_array_manager.services.mutation_receipts import MutationJournal
 from usb_array_manager.services.benchmark_store import BenchmarkStore
 from usb_array_manager.services.host_health import (
     _evidence,
@@ -35,7 +36,7 @@ from usb_array_manager.services.state_file import observe_state_files
 from usb_array_manager.services.windows_cim import detect_usb_storage_devices
 from usb_array_manager.ui.inventory_refresh import observe_production_files
 
-DIAGNOSTIC_COMMANDS = ("inventory", "identity", "health", "cleanup", "backend", "state", "summary")
+DIAGNOSTIC_COMMANDS = ("inventory", "identity", "health", "cleanup", "backend", "state", "summary", "operations")
 
 
 def _error(error):
@@ -77,6 +78,8 @@ class RuntimeDiagnostics:
         if command not in DIAGNOSTIC_COMMANDS:
             raise ValueError(f"Unknown read-only diagnostic: {command}")
         with observe_state_files():
+            if command == "operations":
+                return MutationJournal(self.state_dir / "mutation_operations.json").summary()
             if command == "state":
                 return self._state()
             if command == "cleanup":
@@ -227,6 +230,7 @@ class RuntimeDiagnostics:
     def _summary(self, devices):
         state = self._state()
         cleanup = self._cleanup()
+        operations = MutationJournal(self.state_dir / "mutation_operations.json").summary()
         try:
             backend = self._backend(devices)
             gate = backend["production_gate"]
@@ -234,7 +238,8 @@ class RuntimeDiagnostics:
             backend = {"error": _error(error)}
             gate = {"eligible": False, "reason": str(error)}
         return {
-            "status": "BLOCKED" if cleanup["blocked"] or not gate["eligible"] or state["status"] == "INVALID" else "READY",
+            "status": "BLOCKED" if operations["status"] != "CLEAR" or cleanup["blocked"] or not gate["eligible"] or state["status"] == "INVALID" else "READY",
+            "operations": operations,
             "connected_devices": len(devices), "state": {name: v["status"] for name, v in state["files"].items()},
             "cleanup": {k: v for k, v in cleanup.items() if k != "records"},
             "backend": backend, "storage_mutation_authorized": False,

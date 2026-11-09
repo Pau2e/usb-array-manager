@@ -1251,6 +1251,7 @@ class MainWindow(QMainWindow):
             page.progress.setText("Verification not started: another operation or scan is active.")
             return
         generation = page.snapshot.get("generation")
+        manifest_digest = page.snapshot.get("manifest_digest")
         if not page.snapshot.get("verification_available", page.snapshot["state"] in {"READY", "STALE"}) or not generation:
             page.progress.setText("A complete owned production manifest must pass read-only inspection first.")
             return
@@ -1263,7 +1264,7 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
             self._production_review_active = False
         if phrase and not self._closing:
-            self._start_production_worker("verify", lambda log: self._production_service.verify_existing(phrase, generation, log))
+            self._start_production_worker("verify", lambda log: self._production_service.verify_existing(phrase, generation, log, expected_manifest_digest=manifest_digest))
         else:
             page.progress.setText("Production verification cancelled; no attachment started.")
             self._set_storage_controls_busy(False)

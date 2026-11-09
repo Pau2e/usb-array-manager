@@ -33,6 +33,7 @@ _session = None
 _session_lock = threading.RLock()
 _guard = threading.local()
 _operation = contextvars.ContextVar("usb_log_operation", default=None)
+_service_session_id = uuid.uuid4().hex
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,12 @@ class _Operation:
 def _operation_id():
     current = _operation.get()
     return current.id if current else "-"
+
+
+def operation_metadata():
+    """Metadata shared by durable write receipts and diagnostic events."""
+    return {"session_id": _session.session_id if _session else _service_session_id,
+            "app_version": __version__, "git_revision": _session.git_revision if _session else None}
 
 
 @contextmanager

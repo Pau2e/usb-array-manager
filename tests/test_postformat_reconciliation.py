@@ -246,7 +246,7 @@ class PostformatReconciliationTests(unittest.TestCase):
                 ),
             ),
         )
-        self.service.detector = Mock(side_effect=[[before], [after]])
+        self.service.detector = Mock(side_effect=[[before], [before], [after]])
         result = self.service.prepare(
             PreparationConfirmation(before, True, "FORMAT SLOT 1")
         )

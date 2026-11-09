@@ -3,6 +3,21 @@
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.
 
+## Version 0.8.3 — Controlled write development
+
+Host preparation and production VHDX workflows retain their typed human
+confirmations and now save durable mutation receipts before dispatch. Cleanup
+journal blocks apply to host formatting and production prerequisites. Production
+verification also binds confirmation to the reviewed manifest digest.
+
+Inspect operation and recovery records with
+`py -3.12 -m usb_array_manager.diagnostics operations`. The read-only `summary`
+command includes pending operations. Receipts are stored in
+`%USERPROFILE%\Documents\USBArrayManager\mutation_operations.json` and correlate
+with the existing text and JSONL logs. Pending receipts require manual review.
+See the [v0.8.3 development report](docs/v0.8.3-report.md) for the lifecycle,
+validation and remaining recovery-interface work.
+
 ## Version 0.8.2 — Runtime diagnostics
 
 Run a diagnostic from PowerShell with Python 3.12:
@@ -22,6 +37,7 @@ Python Scripts directory is outside PATH.
 | `backend` | Backend assessments, host readiness, capacity checks, production gate and current production file observations |
 | `state` | Validation of the five PC state documents with the application's own readers |
 | `summary` | State, cleanup and readiness in one observation |
+| `operations` | Durable mutation intent, verified outcomes and pending recovery records |
 
 Each valid command writes one JSON response to stdout. Exit codes are 0 for a
 completed observation, 1 for a diagnostic execution error, and 2 for an invalid

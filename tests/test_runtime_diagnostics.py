@@ -45,7 +45,7 @@ class RuntimeDiagnosticTests(unittest.TestCase):
         self.addCleanup(self.detection.stop)
 
     def test_all_commands_run_without_creating_state_or_dispatching_mutations(self):
-        commands = {"inventory", "identity", "health", "cleanup", "backend", "state", "summary"}
+        commands = {"inventory", "identity", "health", "cleanup", "backend", "state", "summary", "operations"}
         self.assertEqual(set(DIAGNOSTIC_COMMANDS), commands)
         with ExitStack() as stack:
             prohibited = []
