@@ -101,6 +101,7 @@ from usb_array_manager.ui.host_preparation import (
 from usb_array_manager.ui.raid10_planner_dialog import Raid10PlannerDialog
 from usb_array_manager.ui.vhdx_together_worker import VhdxTogetherThread
 from usb_array_manager.ui.inventory_refresh import InventorySnapshot, inventory_key, safety_key, observe_production_files, describe_safety_change
+from usb_array_manager.ui.operation_feedback import OperationFeedback
 
 
 class DeviceScanThread(QThread):
@@ -307,6 +308,7 @@ class MainWindow(QMainWindow):
         self._benchmark_batch: _BenchmarkBatchState | None = None
         self._vhdx_batch: _VhdxBatchState | None = None
         self._closing = False
+        self._operation_feedback = OperationFeedback(self)
         self._rescan_requested = False
         self._native_filter_installed = False
         self._inventory_received = False
@@ -1140,7 +1142,7 @@ class MainWindow(QMainWindow):
         if self._selected_backend_name == self._vhdx_backend.name:
             self._backend_tab.preview.setPlainText(preview)
 
-    def _start_production_worker(self, operation, function):
+    def _start_production_worker(self, operation, function, *, notify=True):
         page = self._backend_tab.production_vhdx
         if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
             page.progress.setText("Production action not started: another operation/scan is active; concurrent request rejected.")
@@ -1159,12 +1161,15 @@ class MainWindow(QMainWindow):
         thread.failed.connect(self._production_failed)
         thread.finished.connect(self._production_finished)
         self._set_storage_controls_busy(True)
+        if notify:
+            self._operation_feedback.begin(page.progress.text())
         try:
             thread.start()
         except Exception as error:
             self._production_thread = None
             thread.deleteLater()
             self._production_failed(str(error))
+            self._operation_feedback.finish()
             self._set_storage_controls_busy(False)
 
     def _review_production_creation(self):
@@ -1176,20 +1181,21 @@ class MainWindow(QMainWindow):
     def _review_new_production_set(self):
         self._start_production_worker("review_new_set", self._production_service.review_new_set)
 
-    def _inspect_production_files(self):
-        self._start_production_worker("inspect", self._production_service.inspect)
+    def _inspect_production_files(self, *, notify=True):
+        self._start_production_worker("inspect", self._production_service.inspect, notify=notify)
 
     def _maybe_inspect_production(self):
         if (self._production_scan_pending and not self._storage_job_active()
             and self._scan_thread is None and not self._closing):
             self._production_scan_pending = False
-            self._inspect_production_files()
+            self._inspect_production_files(notify=False)
 
     def _production_progress(self, message):
         snapshot = None
         if isinstance(message, dict):
             snapshot, message = message.get("manifest"), message["message"]
         self._backend_tab.production_vhdx.progress.setText(message)
+        self._operation_feedback.update(message)
         self._log("Production VHDX files", message)
         if snapshot is not None:
             self._backend_tab.production_vhdx.set_snapshot(self._production_snapshot(snapshot))
@@ -1201,12 +1207,18 @@ class MainWindow(QMainWindow):
         operation = self._production_thread.operation
         if operation in {"review", "review_resume", "review_new_set"}:
             self._pending_production_review = result
+            self._operation_feedback.notify = False
+            self._operation_feedback.result(True, "Review complete; awaiting confirmation.")
             return
         snapshot = result
         self._backend_tab.production_vhdx.set_snapshot(snapshot)
         self._production_progress(snapshot.get("message", "Production file operation completed."))
+        self._operation_feedback.result(
+            snapshot["state"] in {"READY", "NOT CREATED"}, self._backend_tab.production_vhdx.progress.text()
+        )
 
     def _production_failed(self, message):
+        self._operation_feedback.result(False, message)
         self._production_progress("FAILED / NEEDS REVIEW: " + message)
         self._production_scan_pending = True
         try:
@@ -1221,6 +1233,7 @@ class MainWindow(QMainWindow):
         self._production_thread = None
         operation = thread.operation
         thread.deleteLater()
+        self._operation_feedback.finish()
         review, self._pending_production_review = self._pending_production_review, None
         if review is not None and not self._closing:
             self._production_review_active = True
@@ -1429,6 +1442,7 @@ class MainWindow(QMainWindow):
         self._host_thread.failed.connect(self._host_failed)
         self._host_thread.finished.connect(self._host_finished)
         self._set_storage_controls_busy(True)
+        self._operation_feedback.begin(f"Slot {slot} · {action}")
         try:
             self._host_thread.start()
         except Exception as error:
@@ -1438,8 +1452,11 @@ class MainWindow(QMainWindow):
             page.end_action()
             self._set_storage_controls_busy(False)
             self._log("Host preparation", str(error))
+            self._operation_feedback.result(False, str(error))
+            self._operation_feedback.finish()
 
     def _host_progress(self, message):
+        self._operation_feedback.update(message)
         self._backend_tab.host_preparation.progress.setText(message)
         page = self._backend_tab.host_preparation
         if self._host_thread is not None:
@@ -1457,9 +1474,11 @@ class MainWindow(QMainWindow):
         self._refresh_backend_assessments(set())
         action = ("NTFS connection recheck" if self._host_thread.connection_review else "Identity recording" if self._host_thread.identity_only else "Host preparation" if self._host_thread.confirmation else "Read-only recheck") if self._host_thread else "Host action"
         self._host_progress(f"Slot {target.slot}: {action} completed successfully. Review current status; no other member was started.")
+        self._operation_feedback.result(True, self._backend_tab.host_preparation.progress.text())
         self._log("Host preparation", "Readiness and production sizing recalculated from current host measurements; fresh four-member validation required.")
 
     def _host_failed(self, message):
+        self._operation_feedback.result(False, message)
         self._host_progress("FAILED / NEEDS REVIEW: " + message)
         self._refresh_host_preparation()
         QMessageBox.warning(self, "Host preparation stopped — review required", message + "\nNo other member will be started. Inventory will refresh; no automatic reformat.")
@@ -1472,6 +1491,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.host_preparation.end_action()
         self._set_storage_controls_busy(False)
         self._refresh_host_preparation()
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
         else:
@@ -1550,8 +1570,11 @@ class MainWindow(QMainWindow):
         self._vhdx_thread.diagnostic.connect(
             lambda message: self._log("VHDX DiskPart", message)
         )
+        self._vhdx_thread.diagnostic.connect(self._operation_feedback.update)
         self._vhdx_thread.finished.connect(self._vhdx_thread_finished)
         self._set_storage_controls_busy(True)
+        if self._vhdx_batch is None:
+            self._operation_feedback.begin(f"Slot {device.slot} VHDX {action}")
         self._log("VHDX probe", f"Started Slot {device.slot} {action}; VHDX size 8 GiB (expandable).")
         self._vhdx_thread.start()
         return True
@@ -1613,8 +1636,14 @@ class MainWindow(QMainWindow):
             self._backend_tab.set_batch_progress(
                 f"Slot {result.slot}: {result.status} — cleanup: {result.cleanup_status}"
             )
+            clear = not (self._cleanup_ui_reason or result.leftover_path)
+            self._operation_feedback.result(
+                result.status == SUPPORTED and clear,
+                self._backend_tab.batch_progress.text(),
+            )
 
     def _vhdx_probe_failed(self, message: str) -> None:
+        self._operation_feedback.result(False, message)
         # Keep the durable RUNNING receipt: no cleanup result was proven.
         self._active_probe_receipt = None
         self._update_cleanup_ui()
@@ -1642,6 +1671,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._start_next_vhdx_batch_step)
             return
         self._set_storage_controls_busy(False)
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
 
@@ -1762,6 +1792,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.batch_cancel_button.setVisible(True)
         self._backend_tab.batch_cancel_button.setEnabled(True)
         self._set_storage_controls_busy(True)
+        self._operation_feedback.begin(f"VHDX batch {action}", popup=False)
         self._log("VHDX batch", f"Started {action}, {runs} run(s) per slot, sequentially.")
         self._start_next_vhdx_batch_step()
 
@@ -1810,11 +1841,13 @@ class MainWindow(QMainWindow):
         self._together_thread.validation_finished.connect(self._vhdx_together_result)
         self._together_thread.validation_failed.connect(self._vhdx_together_failed)
         self._together_thread.progress.connect(self._backend_tab.set_batch_progress)
+        self._together_thread.progress.connect(self._operation_feedback.update)
         self._together_thread.diagnostic.connect(lambda message: self._log("Four-member validation", message))
         self._together_thread.finished.connect(self._vhdx_together_finished)
         self._backend_tab.show_together_started()
         self._backend_tab.batch_cancel_button.setVisible(False)
         self._set_storage_controls_busy(True)
+        self._operation_feedback.begin("Four-member 8 GiB validation")
         try:
             self._together_thread.start()
         except Exception as error:
@@ -1822,6 +1855,7 @@ class MainWindow(QMainWindow):
             self._vhdx_together_finished()
 
     def _vhdx_together_result(self, result: VhdxTogetherResult) -> None:
+        persistence_error = ""
         devices = self._together_thread.devices if self._together_thread is not None else ()
         plan = getattr(self._together_thread, "saved_plan", None)
         try:
@@ -1839,6 +1873,7 @@ class MainWindow(QMainWindow):
             self._host_validation_at = validation["at"] if validation else None
         except Exception as error:
             self._host_validation_at = None
+            persistence_error = str(error)
             self._log("Host preparation validation", str(error))
         try:
             ambiguous = self._slot_store.ambiguous_slots(self._connected_devices)
@@ -1860,8 +1895,13 @@ class MainWindow(QMainWindow):
             )
             QMessageBox.critical(self, "VHDX cleanup required", self._together_cleanup_blocker)
         self._update_cleanup_ui()
+        self._operation_feedback.result(
+            result.status == "READY" and not (self._cleanup_ui_reason or persistence_error),
+            persistence_error or self._cleanup_ui_reason or result.explanation,
+        )
 
     def _vhdx_together_failed(self, message: str) -> None:
+        self._operation_feedback.result(False, message)
         self._vhdx_backend.record_together(None)
         try:
             ambiguous = self._slot_store.ambiguous_slots(self._connected_devices)
@@ -1881,6 +1921,7 @@ class MainWindow(QMainWindow):
             self._together_thread.deleteLater()
         self._together_thread = None
         self._set_storage_controls_busy(False)
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
 
@@ -1986,6 +2027,7 @@ class MainWindow(QMainWindow):
         thread.failed.connect(self._cleanup_recheck_failed)
         thread.finished.connect(self._cleanup_recheck_finished)
         self._set_storage_controls_busy(True)
+        self._operation_feedback.begin("Read-only cleanup check")
         page.set_cleanup_recheck_status(
             "Checking cleanup… You can continue browsing the other tabs.",
             "This check reads storage evidence. It does not detach, delete, format or repair storage. "
@@ -2004,6 +2046,7 @@ class MainWindow(QMainWindow):
         if self._cleanup_thread is not None:
             message = progress.get("message", "") if isinstance(progress, dict) else str(progress)
             self._backend_tab.cleanup_recheck_status.setText(message)
+            self._operation_feedback.update(message)
 
     def _cleanup_rechecked(self, message):
         if self._cleanup_thread is not None:
@@ -2054,7 +2097,12 @@ class MainWindow(QMainWindow):
             self._cleanup_rechecked(outcome[1])
         else:
             self._cleanup_recheck_failed(outcome[1] if outcome else "Cleanup worker ended without a verified result.")
+        self._operation_feedback.result(
+            bool(outcome and outcome[0] == "completed" and not self._cleanup_ui_reason),
+            self._backend_tab.cleanup_recheck_status.text(),
+        )
         self._set_storage_controls_busy(self._storage_job_active())
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
 
@@ -2140,6 +2188,11 @@ class MainWindow(QMainWindow):
         self._backend_tab.set_performance_batch_results(state.completed)
         self._backend_tab.batch_cancel_button.setVisible(False)
         self._vhdx_batch = None
+        self._operation_feedback.result(
+            count == len(state.devices) and not (state.cancelled or state.stop_reason or self._cleanup_ui_reason),
+            "\n".join(lines),
+        )
+        self._operation_feedback.finish()
         self._set_storage_controls_busy(False)
         self._log("VHDX batch summary", "\n".join(lines))
         if self._closing:
@@ -2231,6 +2284,8 @@ class MainWindow(QMainWindow):
         self._progress.setVisible(True)
         self._cancel_benchmark_button.setVisible(True)
         self._set_storage_controls_busy(True)
+        if self._benchmark_batch is None:
+            self._operation_feedback.begin(f"Benchmark Slot {device.slot}", popup=False)
         self._benchmarks_tab.status.setStyleSheet("")
         if self._benchmark_batch is None:
             self._benchmarks_tab.status.setText(
@@ -2295,6 +2350,7 @@ class MainWindow(QMainWindow):
             runs=runs,
             include_random_4k=random_checkbox.isChecked(),
         )
+        self._operation_feedback.begin("Benchmark all slots", popup=False)
         self._set_storage_controls_busy(True)
         self._progress.setVisible(True)
         self._cancel_benchmark_button.setVisible(True)
@@ -2411,6 +2467,11 @@ class MainWindow(QMainWindow):
         if state.stop_reason:
             summary += f"\n{state.stop_reason}"
         self._benchmark_batch = None
+        self._operation_feedback.result(
+            not (cancelled or state.failures or state.stop_reason) and len(state.completed) == len(state.devices),
+            summary,
+        )
+        self._operation_feedback.finish()
         self._progress.setVisible(False)
         self._cancel_benchmark_button.setVisible(False)
         self._cancel_benchmark_button.setEnabled(True)
@@ -2435,6 +2496,7 @@ class MainWindow(QMainWindow):
         state = self._benchmark_batch
         if state is None:
             self._benchmarks_tab.status.setText(message)
+            self._operation_feedback.update(message, percent)
             return
         if state.cancelled:
             return
@@ -2443,6 +2505,7 @@ class MainWindow(QMainWindow):
             f"Benchmarking Slot {device.slot} of {len(state.devices)} — run "
             f"{state.run_index + 1} of {state.runs}: {message}"
         )
+        self._operation_feedback.update(self._benchmarks_tab.status.text(), percent)
 
     def _cancel_benchmark(self) -> None:
         if self._benchmark_batch is not None:
@@ -2473,6 +2536,7 @@ class MainWindow(QMainWindow):
             )
             return
         self._save_benchmark_result(result)
+        self._operation_feedback.result(True, f"Slot {result.slot}: benchmark complete")
         self._set_benchmark_results_on_models()
         self._benchmarks_tab.status.setText(
             f"Slot {result.slot}: {result.qualification} — benchmark complete"
@@ -2523,6 +2587,7 @@ class MainWindow(QMainWindow):
             "Benchmark failed; temporary-file cleanup was attempted."
         )
         self._log("Benchmark error", message)
+        self._operation_feedback.result(False, message)
         QMessageBox.warning(self, "Benchmark failed", message)
 
     def _benchmark_cancelled(self) -> None:
@@ -2534,6 +2599,7 @@ class MainWindow(QMainWindow):
             "Benchmark cancelled; temporary file deleted."
         )
         self._log("Benchmark", "Benchmark cancelled; temporary file deleted.")
+        self._operation_feedback.result(False, "Benchmark cancelled; temporary file deleted.")
 
     def _benchmark_finished(self) -> None:
         thread = self._benchmark_thread
@@ -2547,6 +2613,7 @@ class MainWindow(QMainWindow):
         self._cancel_benchmark_button.setVisible(False)
         self._cancel_benchmark_button.setEnabled(True)
         self._set_storage_controls_busy(False)
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
 

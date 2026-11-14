@@ -36,6 +36,21 @@ receipts this way while preserving their original bytes.
 All 889 tests passed on 2026-11-14, including startup, empty-inventory and
 interrupted-receipt regressions. Static checks and compilation passed.
 
+Later live acceptance on 2026-11-14 passed four-member temporary validation
+at 22:32 and owned production verification at 22:36:13 Bangkok time.
+All four identities and CanPool=True were proven and all attachments detached
+cleanly. Cleanup now has 117 resolved records. Shutdown at 22:37 was interrupted
+while inventory was running and lacks a successful session-end receipt.
+
+User-started host, VHDX, cleanup and benchmark workers now share a status-bar
+progress indicator, elapsed time and completion sounds with a saved Sound toggle.
+Host, validation and production operations have completion summaries.
+Success is announced after the worker exits and verified results are available.
+Background inspections retain the last visible result. Verification covered
+all 894 tests, 41 focused cases and static checks. One subprocess test initially
+lacked the test-module import path in the runner and passed with its complete
+20-test concurrency module after that environment correction.
+
 Live Host Preparation formatting acceptance and the dedicated human-reviewed
 pending-receipt resolution interface remain follow-up work.
 Interrupted receipts remain pending until reviewed.
