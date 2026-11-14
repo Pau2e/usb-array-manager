@@ -30,6 +30,9 @@ class FakeDeploymentRunner:
     def environment(self):
         return dict(subsystem_id="windows-local-subsystem", pools=copy.deepcopy(self.pools))
 
+    def boot_time(self):
+        return "2000-01-01T00:00:00+00:00"
+
     def attach(self, member, *, permanent=False):
         if permanent is not True:
             raise AssertionError("Deployment attachments must have permanent lifetime")

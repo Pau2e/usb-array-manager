@@ -16,6 +16,11 @@ Read-only deployment inspection is available through
 `py -3.12 -m usb_array_manager.diagnostics deployment`.
 See the [v0.8.4 report and manual acceptance plan](docs/v0.8.4-report.md).
 Live hardware deployment acceptance is the next human-authorized step.
+For an interrupted verified POOL_CREATED stage, use
+**Review continuation from verified existing pool…** in the same Windows boot.
+Its fresh plan and distinct CONTINUE phrase authorize only the remaining stages.
+The original failed receipt stays available and is linked to the successful
+continuation receipt. Uncertain later stages require human reconciliation.
 
 ## Version 0.8.3 — Controlled write foundation
 

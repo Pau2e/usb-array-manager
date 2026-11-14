@@ -384,6 +384,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.production_vhdx.verify_requested.connect(self._review_production_verification)
         self._backend_tab.storage_deployment.review_requested.connect(self._review_storage_deployment)
         self._backend_tab.storage_deployment.inspect_requested.connect(self._inspect_storage_deployment)
+        self._backend_tab.storage_deployment.continue_requested.connect(self._review_deployment_continuation)
         self._backend_tab.performance_requested.connect(
             lambda slot: self._start_vhdx_probe(slot, performance=True)
         )
@@ -1246,6 +1247,11 @@ class MainWindow(QMainWindow):
     def _inspect_storage_deployment(self):
         self._start_deployment_worker("inspect", self._deployment_service.inspect)
 
+    def _review_deployment_continuation(self):
+        self._selected_backend_name = self._vhdx_backend.name
+        self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
+        self._start_deployment_worker("continue_review", self._deployment_service.review_continuation)
+
     def _start_deployment_worker(self, action, function):
         if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
             return
@@ -1276,14 +1282,17 @@ class MainWindow(QMainWindow):
 
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
-        if action == "review":
+        if action in {"review", "continue_review"}:
             self._pending_deployment_review = result
-            page.summary.setText("PRECHECK READY — exact four-member plan awaiting human confirmation")
+            page.summary.setText(
+                "PRECHECK READY — existing pool verified; remaining stages awaiting confirmation"
+                if action == "continue_review" else "PRECHECK READY — exact four-member plan awaiting human confirmation"
+            )
             page.details.setPlainText(result.describe())
             self._operation_feedback.notify = False
             self._operation_feedback.result(True, "Exact plan reviewed; awaiting human confirmation.")
             return
-        if action == "deploy":
+        if action in {"deploy", "continue"}:
             result = dict(status=result["status"], recorded=result, live=result["observed"], blockers=[])
         page.set_result(result)
         page.set_busy(True)
@@ -1330,8 +1339,10 @@ class MainWindow(QMainWindow):
             self._production_review_active = False
         self._set_storage_controls_busy(False)
         if confirmation is not None and not self._closing:
+            continuing = bool(review.payload.get("continuation"))
+            execute = self._deployment_service.continue_deployment if continuing else self._deployment_service.deploy
             self._start_deployment_worker(
-                "deploy", lambda log: self._deployment_service.deploy(confirmation, log)
+                "continue" if continuing else "deploy", lambda log: execute(confirmation, log)
             )
         else:
             self._backend_tab.storage_deployment.progress.setText("Deployment confirmation cancelled.")

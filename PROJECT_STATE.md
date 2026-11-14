@@ -32,6 +32,22 @@ required. The fix passed 23 focused tests, static checks and compilation.
 The partial pool and original deployment/operation evidence require human review
 before further storage mutation.
 
+A controlled continuation now covers a verified POOL_CREATED result from the
+original Windows boot with no later pending command. The GUI reviews the exact
+existing pool and requires a distinct CONTINUE confirmation. It reuses the
+remaining deployment stages and retains the original failed record in history.
+Successful continuation receipts cryptographically link their source evidence.
+Read-only inspection confirms the real source receipt, four current owned pool
+members, zero mirrors and the original boot. Development leaves that live state
+unchanged until the user confirms the continuation plan in the GUI.
+
+Continuation verification passed all 942 unique tests, including 14 continuation
+service regressions and GUI confirmation/duplicate-dispatch coverage. Focused
+receipt tests also cover changed or deleted source evidence after completion.
+Static checks, compilation and whitespace checks passed. An incomplete terminal
+receipt, changed history or restored old state cannot declare a successful
+continuation or authorize another dispatch.
+
 ### v0.8.3 checkpoint
 
 Existing human-confirmed host and production services now persist operation

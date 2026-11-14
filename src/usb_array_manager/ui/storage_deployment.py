@@ -15,14 +15,16 @@ class DeploymentDialog(QDialog):
     def __init__(self, review, parent=None):
         super().__init__(parent)
         self.review = review
-        self.setWindowTitle("Authorize Storage Spaces deployment")
+        continuing = bool(review.payload.get("continuation"))
+        self.setWindowTitle("Authorize existing pool continuation" if continuing else "Authorize Storage Spaces deployment")
         self.resize(800, 650)
         layout = QVBoxLayout(self)
         description = QPlainTextEdit(review.describe())
         description.setReadOnly(True)
         layout.addWidget(description, 1)
         self.acknowledge = QCheckBox(
-            "I authorize the listed four members, new pool, mirror, partition and NTFS format."
+            "I authorize the verified existing pool, new mirror, partition and NTFS format."
+            if continuing else "I authorize the listed four members, new pool, mirror, partition and NTFS format."
         )
         layout.addWidget(self.acknowledge)
         layout.addWidget(QLabel("Type exactly " + review.phrase))
@@ -30,7 +32,8 @@ class DeploymentDialog(QDialog):
         layout.addWidget(self.phrase)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.execute = buttons.addButton(
-            "Deploy and format the new mirror", QDialogButtonBox.ButtonRole.AcceptRole
+            "Continue and format the new mirror" if continuing else "Deploy and format the new mirror",
+            QDialogButtonBox.ButtonRole.AcceptRole,
         )
         self.execute.setAutoDefault(False)
         self.execute.setEnabled(False)
@@ -55,6 +58,7 @@ class DeploymentDialog(QDialog):
 class DeploymentPage(QWidget):
     review_requested = Signal()
     inspect_requested = Signal()
+    continue_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -76,22 +80,34 @@ class DeploymentPage(QWidget):
         layout.addWidget(self.details, 1)
         self.review_button = QPushButton("Review exact four-member deployment plan…")
         self.inspect_button = QPushButton("Inspect deployment state (read-only)")
+        self.continue_button = QPushButton("Review continuation from verified existing pool…")
         self.review_button.clicked.connect(self.review_requested.emit)
         self.inspect_button.clicked.connect(self.inspect_requested.emit)
+        self.continue_button.clicked.connect(self.continue_requested.emit)
         layout.addWidget(self.review_button)
         layout.addWidget(self.inspect_button)
+        layout.addWidget(self.continue_button)
         self.progress = QLabel("No deployment operation started.")
         self.progress.setWordWrap(True)
         layout.addWidget(self.progress)
         self.recorded = False
+        self.continuable = False
+        self.continue_button.setEnabled(False)
 
     def set_busy(self, busy):
         self.review_button.setEnabled(not busy and not self.recorded)
         self.inspect_button.setEnabled(not busy)
+        self.continue_button.setEnabled(not busy and self.continuable)
 
     def set_result(self, result):
         recorded = result.get("recorded")
         self.recorded = recorded is not None
+        self.continuable = bool(
+            recorded and recorded.get("status") == "RECOVERY REQUIRED"
+            and recorded.get("stage") == "POOL_CREATED"
+            and recorded.get("pending_stage") is None
+            and not recorded.get("continued_from")
+        )
         stage = recorded.get("stage", "PRECHECK") if recorded else "PRECHECK"
         pending = recorded.get("pending_stage") if recorded else None
         self.summary.setText(f"{result['status']} — last verified stage {stage}" + (f"; pending {pending}" if pending else ""))

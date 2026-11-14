@@ -5,6 +5,7 @@ from unittest.mock import patch
 from PySide6.QtWidgets import QDialog
 
 import test_production_ui as production_ui
+from test_deployment_continuation import stop_after_verified_pool
 from test_storage_deployment import FakeDeploymentRunner
 from usb_array_manager.services.storage_deployment import DeploymentConfirmation, StorageDeploymentService
 from usb_array_manager.services.raid10_plan_store import Raid10PlanStore
@@ -96,3 +97,44 @@ class DeploymentUiTests(unittest.TestCase):
         self.assertIn("RECOVERY REQUIRED", self.page.summary.text())
         self.assertFalse(self.page.review_button.isEnabled())
         self.assertEqual(self.runner.mutations, calls)
+
+    def test_continuation_review_cancellation_and_distinct_phrase(self):
+        stop_after_verified_pool(self.service)
+        self.window._refresh_host_preparation()
+        self.assertTrue(self.page.continue_button.isEnabled())
+        review = self.service.review_continuation()
+        dialog = DeploymentDialog(review, self.window)
+        self.addCleanup(dialog.close)
+        self.assertIn("continuation", dialog.windowTitle())
+        dialog.acknowledge.setChecked(True)
+        dialog.phrase.setText(review.phrase.replace("CONTINUE", "DEPLOY"))
+        self.assertFalse(dialog.execute.isEnabled())
+        dialog.phrase.setText(review.phrase)
+        self.assertTrue(dialog.execute.isEnabled())
+        calls = list(self.runner.mutations)
+        with patch("usb_array_manager.ui.main_window.DeploymentDialog") as confirmation:
+            confirmation.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            self.page.continue_button.click()
+            self.finish()
+        self.assertEqual(self.runner.mutations, calls)
+        self.assertTrue(self.page.continue_button.isEnabled())
+
+    def test_gui_continuation_uses_existing_pool_and_completion_receipt(self):
+        stop_after_verified_pool(self.service)
+        self.window._refresh_host_preparation()
+        calls = list(self.runner.mutations)
+        with patch("usb_array_manager.ui.main_window.DeploymentDialog") as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            def confirmation():
+                review = dialog.call_args.args[0]
+                return DeploymentConfirmation(review, review.phrase)
+            dialog.return_value.confirmation.side_effect = confirmation
+            self.page.continue_button.click()
+            self.window._review_deployment_continuation()
+            self.finish()
+        self.assertIn("COMPLETE", self.page.summary.text())
+        self.assertFalse(self.page.continue_button.isEnabled())
+        self.assertEqual(self.runner.mutations[len(calls):], [
+            "MIRROR_CREATED", "DISK_INITIALIZED", "PARTITION_CREATED", "FORMAT_COMPLETED", "IO_VERIFIED",
+        ])
+        self.assertEqual(self.service.inspect()["status"], "COMPLETE")

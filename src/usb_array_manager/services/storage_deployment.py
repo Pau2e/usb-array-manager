@@ -1,6 +1,7 @@
 """Human-authorized first deployment, with durable intent before every write."""
 
 from dataclasses import asdict, dataclass
+from datetime import datetime
 import json
 import re
 import traceback
@@ -41,12 +42,15 @@ class DeploymentReview:
 
     @property
     def phrase(self):
-        return "DEPLOY STORAGE MIRROR " + self.payload["deployment_id"][:8].upper()
+        action = "CONTINUE" if self.payload.get("continuation") else "DEPLOY"
+        return action + " STORAGE MIRROR " + self.payload["deployment_id"][:8].upper()
 
     def describe(self):
         p = self.payload
+        continuation = p.get("continuation")
         lines = [
-            "Create a NEW Storage Spaces two-way mirror and format its new volume NTFS.",
+            ("Continue from the verified existing pool " + continuation["pool_id"]
+             if continuation else "Create a NEW Storage Spaces two-way mirror and format its new volume NTFS."),
             "Requested geometry: Mirror, 2 data copies, 2 columns, Fixed provisioning.",
             "RAID10-like layout. Windows controls allocation across the four members.",
             f"Planned mirror size: {gib(p['size'])}. NTFS usable space will be smaller.",
@@ -63,9 +67,18 @@ class DeploymentReview:
                 f"VHDX: {m['path']}",
                 f"Image ID: {m['expected_image_id']}",
                 f"Storage UniqueId: {m['virtual_identity']['physical_unique_id']}",
-                "CanPool: last production verification True; checked live again before pool creation.",
+                ("Current membership in the exact owned pool is revalidated."
+                 if continuation else "CanPool: last production verification True; checked live again before pool creation."),
             ]
-        lines += [f"New pool: {p['pool_name']}", f"New mirror: {p['mirror_name']}"]
+        lines += [
+            ("Existing verified pool: " if continuation else "New pool: ") + p["pool_name"],
+            f"New mirror: {p['mirror_name']}",
+        ]
+        if continuation:
+            lines += [
+                "Remaining stages: mirror, GPT initialization, new partition, NTFS format and read/write verification.",
+                "Historical operation: " + continuation["operation_id"],
+            ]
         return "\n".join(lines)
 
 
@@ -226,10 +239,16 @@ class StorageDeploymentService:
         self.plan_store = plan_store or Raid10PlanStore(self.preparation.store.path.parent / "raid10_plan.json")
         self.runner_factory = runner_factory or WindowsDeploymentRunner
 
-    def _pending(self):
+    def _pending(self, allowed=None):
         pending = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").summary()["pending"]
         current = operation_metadata()["operation_id"]
-        if any(p["operation_id"] != current for p in pending):
+        if any(
+            p["operation_id"] != current and not (
+                allowed and p["operation_id"] == allowed["operation_id"]
+                and digest(p) == allowed["receipt_digest"]
+            )
+            for p in pending
+        ):
             raise DeploymentError("An incomplete mutation receipt requires review before deployment.")
 
     def _fingerprints(self):
@@ -311,8 +330,169 @@ class StorageDeploymentService:
         if any(expected & set(map(token, p["member_ids"])) for p in environment["pools"]):
             raise DeploymentError("A selected member already belongs to a pool.")
 
-    def _revalidate(self, plan, runner, *, creating=False):
-        self._pending()
+    @staticmethod
+    def _validate_plan(plan):
+        identifier = plan["deployment_id"]
+        if (
+            uuid.UUID(identifier).hex != identifier
+            or plan["pool_name"] != "USBArray-" + identifier
+            or plan["mirror_name"] != "USBMirror-" + identifier
+            or plan["label"] != "USBArray"
+            or plan["geometry"] != dict(resiliency="Mirror", copies=2, columns=2, provisioning="Fixed")
+            or set(plan["members"]) != {"1", "2", "3", "4"}
+            or type(plan["size"]) is not int
+            or plan["size"] != ((min(m["logical_bytes"] for m in plan["members"].values()) - GIB) * 2) // ALIGNMENT * ALIGNMENT
+        ):
+            raise DeploymentError("Deployment plan configuration is untrusted.")
+
+    def _continuation_source(self, data):
+        d = data["deployment"]
+        if not d or (
+            d["status"] != "RECOVERY REQUIRED" or d["stage"] != "POOL_CREATED"
+            or d["pending_stage"] is not None
+            or set(d["identities"]) != {"pool_id"}
+        ):
+            raise DeploymentError("Continuation requires a verified pool with no later pending command.")
+        self._validate_plan(d["authorized"])
+        journal = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").load()
+        if any(
+            r.get("operation_type") == "StorageDeploymentService.continue_deployment" and r["steps"]
+            for r in journal["operations"].values()
+        ):
+            raise DeploymentError("A continuation command already exists. Review the latest deployment evidence.")
+        receipt = journal["operations"].get(d["operation_id"])
+        try:
+            expected = ["ATTACH_SLOT_1", "ATTACH_SLOT_2", "ATTACH_SLOT_3", "ATTACH_SLOT_4", "POOL_CREATED"]
+            valid = (
+                receipt["operation_type"] == "StorageDeploymentService.deploy"
+                and receipt["status"] == "NEEDS_REVIEW"
+                and receipt["session_id"] == d["session_id"]
+                and json.loads(receipt["authorized_identity_snapshot"]["review"]["payload_json"]) == d["authorized"]
+                and [s["command"] for s in receipt["steps"]] == expected
+                and all(s["result"]["status"] == "VERIFIED" for s in receipt["steps"])
+                and all(s["final_identity_proof"]["authorized"] == d["authorized"] for s in receipt["steps"])
+                and receipt["steps"][-1]["final_identity_proof"]["member_proof"] == d["member_proof"]
+                and receipt["steps"][-1]["result"]["postcondition"] == d["observed"]
+                and receipt["steps"][-1]["result"]["command_result"]["pool_id"] == d["identities"]["pool_id"]
+                and digest(receipt["recovery_evidence"]["deployment"]) == digest(d)
+            )
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise DeploymentError("Original verified pool receipt and deployment evidence do not agree.")
+        verify_collection(list(d["member_proof"].values()), d["authorized"]["members"])
+        return dict(operation_id=d["operation_id"], receipt_digest=digest(receipt),
+                    deployment_digest=digest(d), pool_id=d["identities"]["pool_id"])
+
+    @staticmethod
+    def _pool_observation_digest(observed):
+        value = json.loads(json.dumps(observed))
+        for key in ("member_ids", "virtual_ids"):
+            value["pool"][key] = sorted(map(token, value["pool"][key]))
+        return digest(value)
+
+    @staticmethod
+    def _continuation_boot(runner, source):
+        boot = runner.boot_time()
+        start = datetime.fromisoformat(source["started_at"])
+        boot_at = datetime.fromisoformat(boot)
+        current = datetime.fromisoformat(now())
+        if start.tzinfo is None or boot_at.tzinfo is None or not boot_at <= start <= current:
+            raise DeploymentError("Continuation is limited to the original Windows boot.")
+        return boot
+
+    @logged_operation
+    def review_continuation(self, log=lambda _: None):
+        log = logged_callback("Deployment continuation review", log)
+        with self.preparation.store.exclusive():
+            data = self.store.load()
+            source = self._continuation_source(data)
+            d = data["deployment"]
+            runner = self.runner_factory()
+            try:
+                plan = json.loads(json.dumps(d["authorized"]))
+                plan.update(fingerprints=self._fingerprints(),
+                            image_identity_kind=VHDX_IMAGE_ID_KIND, reviewed_at=now())
+                self._revalidate(plan, runner, allowed=source)
+                runner.prove_images(plan["members"], d["member_proof"])
+                observed = runner.snapshot(plan, d)
+                verify_observation(plan, d, observed, "POOL_CREATED")
+                source.update(
+                    boot_time=self._continuation_boot(runner, d),
+                    state_revision=data["_state_revision"],
+                    observed_digest=self._pool_observation_digest(observed),
+                )
+                plan["continuation"] = source
+                log("Exact existing pool and four owned attached members verified. Remaining stages require fresh human confirmation.")
+                return DeploymentReview(json.dumps(plan, sort_keys=True))
+            finally:
+                runner.close()
+
+    def _validate_continuation(self, plan, data, runner):
+        source = self._continuation_source(data)
+        binding = plan.get("continuation")
+        if not isinstance(binding, dict) or any(binding.get(k) != v for k, v in source.items()):
+            raise DeploymentError("Continuation source changed after confirmation.")
+        if binding.get("state_revision") != data["_state_revision"]:
+            raise DeploymentError("Deployment revision changed after confirmation.")
+        expected = json.loads(json.dumps(data["deployment"]["authorized"]))
+        expected.update(fingerprints=self._fingerprints(),
+                        image_identity_kind=VHDX_IMAGE_ID_KIND, reviewed_at=plan["reviewed_at"])
+        reviewed = dict(plan)
+        reviewed.pop("continuation")
+        if reviewed != expected:
+            raise DeploymentError("Continuation plan changed after review.")
+        if self._continuation_boot(runner, data["deployment"]) != binding.get("boot_time"):
+            raise DeploymentError("Windows boot changed after review.")
+        self._revalidate(plan, runner, allowed=binding)
+        runner.prove_images(plan["members"], data["deployment"]["member_proof"])
+        observed = runner.snapshot(plan, data["deployment"])
+        verify_observation(plan, data["deployment"], observed, "POOL_CREATED")
+        if self._pool_observation_digest(observed) != binding.get("observed_digest"):
+            raise DeploymentError("Live pool evidence changed after confirmation.")
+
+    @logged_operation
+    @controlled_mutation
+    def continue_deployment(self, confirmation, log=lambda _: None):
+        log = logged_callback("Storage deployment continuation", log)
+        if not isinstance(confirmation, DeploymentConfirmation) or not confirmation.review.payload.get("continuation"):
+            raise DeploymentError("A fresh typed continuation confirmation is required.")
+        confirmation.check()
+        plan = confirmation.review.payload
+        with self.preparation.store.exclusive():
+            data = self.store.load()
+            runner = self.runner_factory()
+            started = False
+            try:
+                self._validate_continuation(plan, data, runner)
+                previous = json.loads(json.dumps(data["deployment"]))
+                source = plan["continuation"]
+                d = json.loads(json.dumps(previous))
+                d.update(operation_metadata(), authorized=plan, previous_deployment=previous,
+                         continued_from={k: source[k] for k in ("operation_id", "receipt_digest", "deployment_digest")},
+                         started_at=now(), status="DEPLOYMENT INCOMPLETE",
+                         exception=None, traceback=None)
+                data["deployment"] = d
+                self._save(data, "Typed continuation accepted for the proven existing pool.", log)
+                started = True
+                return self._run_remaining(data, runner, plan, log, allowed=source)
+            except BaseException as error:
+                if started:
+                    d = data["deployment"]
+                    d.update(status="RECOVERY REQUIRED", exception=str(error),
+                             traceback="".join(traceback.format_exception(error)))
+                    try:
+                        self._save(data, "Continuation interrupted; human review required.", log)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                runner.close()
+
+    def _revalidate(self, plan, runner, *, creating=False, allowed=None):
+        self._pending(allowed)
+        if plan.get("continuation") and runner.boot_time() != plan["continuation"]["boot_time"]:
+            raise DeploymentError("Windows boot changed after continuation review.")
         if self._fingerprints() != plan["fingerprints"]:
             raise DeploymentError("Authorized persistent state changed after confirmation.")
         review = self._hosts(runner, creating=creating)
@@ -337,6 +517,49 @@ class StorageDeploymentService:
         self._save(data, "Intent saved for " + stage, log)
         mutation_step(stage, proof)
 
+    def _run_remaining(self, data, runner, plan, log, *, allowed=None):
+        d = data["deployment"]
+        shared = d["member_proof"]
+        for stage in STAGES[STAGES.index(d["stage"]) + 1:-1]:
+            self._revalidate(plan, runner, allowed=allowed)
+            runner.prove_images(plan["members"], shared)
+            if d["stage"] == "ATTACHED":
+                verify_collection(runner.inspect_together(plan["members"]), plan["members"], previous=shared)
+                environment = runner.environment()
+                self._check_environment(environment, plan["members"])
+                if environment != dict(subsystem_id=plan["subsystem_id"], pools=plan["other_pools"]):
+                    raise DeploymentError("Pool topology changed before pool creation.")
+            else:
+                verify_observation(plan, d, runner.snapshot(plan, d), d["stage"])
+            self._intent(data, stage, dict(authorized=plan, identities=d["identities"], member_proof=shared), log)
+            self._revalidate(plan, runner, allowed=allowed)
+            runner.prove_images(plan["members"], shared)
+            result = runner.mutate(stage, plan, d)
+            if not isinstance(result, dict):
+                raise DeploymentError("Storage command result is untrusted.")
+            d["identities"].update(result)
+            self._save(data, "Command returned for " + stage + "; verifying live postconditions.", log)
+            observed = runner.snapshot(plan, d)
+            verify_observation(plan, d, observed, stage)
+            if stage == "MIRROR_CREATED":
+                d["identities"]["disk_id"] = observed["disk"]["id"]
+            if stage == "IO_VERIFIED":
+                if result.get("io_verified") is not True:
+                    raise DeploymentError("Final NTFS read/write roundtrip is unproven.")
+                d["io_verified"] = True
+            d.update(stage=stage, pending_stage=None, observed=observed)
+            self._save(data, stage + " verified from live Windows state.", log)
+            mutation_result(result, observed)
+        self._revalidate(plan, runner, allowed=allowed)
+        runner.prove_images(plan["members"], shared)
+        final = runner.snapshot(plan, d)
+        verify_observation(plan, d, final, "FINAL_VERIFIED")
+        if not d["io_verified"]:
+            raise DeploymentError("Final read/write verification is absent.")
+        d.update(stage="FINAL_VERIFIED", status="COMPLETE", observed=final, pending_stage=None)
+        self._save(data, "COMPLETE: exact pool, actual 2-copy/2-column fixed mirror and usable NTFS verified.", log)
+        return json.loads(json.dumps(d))
+
     @logged_operation
     @controlled_mutation
     def deploy(self, confirmation, log=lambda _: None):
@@ -345,18 +568,7 @@ class StorageDeploymentService:
             raise DeploymentError("Typed deployment confirmation is required.")
         confirmation.check()
         plan = confirmation.review.payload
-        identifier = plan["deployment_id"]
-        if (
-            uuid.UUID(identifier).hex != identifier
-            or plan["pool_name"] != "USBArray-" + identifier
-            or plan["mirror_name"] != "USBMirror-" + identifier
-            or plan["label"] != "USBArray"
-            or plan["geometry"] != dict(resiliency="Mirror", copies=2, columns=2, provisioning="Fixed")
-            or set(plan["members"]) != {"1", "2", "3", "4"}
-            or type(plan["size"]) is not int
-            or plan["size"] != ((min(m["logical_bytes"] for m in plan["members"].values()) - GIB) * 2) // ALIGNMENT * ALIGNMENT
-        ):
-            raise DeploymentError("Deployment plan configuration is untrusted.")
+        self._validate_plan(plan)
         with self.preparation.store.exclusive():
             data = self.store.load()
             if data["deployment"] is not None:
@@ -400,45 +612,7 @@ class StorageDeploymentService:
                 shared = verify_collection(runner.inspect_together(plan["members"]), plan["members"], previous=shared)
                 d.update(stage="ATTACHED", pending_stage=None, member_proof=shared)
                 self._save(data, "Four live File Backed Virtual members and CanPool=True proven.", log)
-                for stage in STAGES[2:-1]:
-                    self._revalidate(plan, runner)
-                    runner.prove_images(plan["members"], shared)
-                    if d["stage"] == "ATTACHED":
-                        verify_collection(runner.inspect_together(plan["members"]), plan["members"], previous=shared)
-                        environment = runner.environment()
-                        self._check_environment(environment, plan["members"])
-                        if environment != dict(subsystem_id=plan["subsystem_id"], pools=plan["other_pools"]):
-                            raise DeploymentError("Pool topology changed before pool creation.")
-                    else:
-                        verify_observation(plan, d, runner.snapshot(plan, d), d["stage"])
-                    self._intent(data, stage, dict(authorized=plan, identities=d["identities"], member_proof=shared), log)
-                    self._revalidate(plan, runner)
-                    runner.prove_images(plan["members"], shared)
-                    result = runner.mutate(stage, plan, d)
-                    if not isinstance(result, dict):
-                        raise DeploymentError("Storage command result is untrusted.")
-                    d["identities"].update(result)
-                    self._save(data, "Command returned for " + stage + "; verifying live postconditions.", log)
-                    observed = runner.snapshot(plan, d)
-                    verify_observation(plan, d, observed, stage)
-                    if stage == "MIRROR_CREATED":
-                        d["identities"]["disk_id"] = observed["disk"]["id"]
-                    if stage == "IO_VERIFIED":
-                        if result.get("io_verified") is not True:
-                            raise DeploymentError("Final NTFS read/write roundtrip is unproven.")
-                        d["io_verified"] = True
-                    d.update(stage=stage, pending_stage=None, observed=observed)
-                    self._save(data, stage + " verified from live Windows state.", log)
-                    mutation_result(result, observed)
-                self._revalidate(plan, runner)
-                runner.prove_images(plan["members"], shared)
-                final = runner.snapshot(plan, d)
-                verify_observation(plan, d, final, "FINAL_VERIFIED")
-                if not d["io_verified"]:
-                    raise DeploymentError("Final read/write verification is absent.")
-                d.update(stage="FINAL_VERIFIED", status="COMPLETE", observed=final, pending_stage=None)
-                self._save(data, "COMPLETE: exact pool, actual 2-copy/2-column fixed mirror and usable NTFS verified.", log)
-                return json.loads(json.dumps(d))
+                return self._run_remaining(data, runner, plan, log)
             except BaseException as error:
                 if started:
                     d = data["deployment"]
@@ -469,9 +643,9 @@ class StorageDeploymentService:
                 runner.close()
             return dict(status="RECOVERY REQUIRED", recorded=d, live=live,
                         blockers=["Deployment has no proven successful terminal state. Candidate observations require human ownership review."])
-        journal = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").load()
+        journal = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").summary()
         receipt = journal["operations"].get(d["operation_id"])
-        if (not receipt or receipt["status"] != "SUCCEEDED"
+        if (journal["pending"] or not receipt or receipt["status"] != "SUCCEEDED"
                 or digest(receipt["postcondition"]) != digest(d)):
             return dict(status="RECOVERY REQUIRED", recorded=d, live=None,
                         blockers=["Final operation receipt is incomplete; recorded COMPLETE is insufficient."])

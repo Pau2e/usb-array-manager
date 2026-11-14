@@ -301,6 +301,14 @@ class WindowsDeploymentRunner(WindowsProductionRunner):
     def environment(self):
         return self._query(COMMON + "\nEnvironment | ConvertTo-Json -Depth 12 -Compress")
 
+    def boot_time(self):
+        return self._query(
+            "$ErrorActionPreference='Stop'\n"
+            "$os=@(Get-CimInstance Win32_OperatingSystem)\n"
+            "if($os.Count -ne 1){throw 'Windows boot identity unavailable'}\n"
+            "ConvertTo-Json -InputObject ($os[0].LastBootUpTime.ToUniversalTime().ToString('o')) -Compress"
+        )
+
     def _payload(self, plan, state):
         return (
             "\n$plan=ConvertFrom-Json " + ps_quote(json.dumps(plan))
