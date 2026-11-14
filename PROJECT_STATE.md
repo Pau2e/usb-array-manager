@@ -18,9 +18,23 @@ Read-only operations inspection preserved the existing PC JSON hashes.
 Live new-production-generation acceptance passed with user GUI confirmation on
 2026-11-09 at 23:52:56 Bangkok time. All four 26 GiB images were created, verified
 with CanPool=True and detached cleanly. The previous manifest is preserved.
-The latest read-only inspection proves all four files are owned and detached.
+The read-only inspection following that run found all four files owned and detached.
 Cleanup has 105 RESOLVED records and zero pending entries. Session shutdown
 completed normally at 00:16:03 on 2026-11-10 with exit code 0.
+
+On 2026-11-14 the live read-only summary found slots 1, 2 and 4 prepared.
+Windows did not report the reserved slot 3 device. Its recorded volume was
+unmounted, so the four-file ownership check could not complete. All five
+state documents validated, all 105 cleanup records were resolved and no write
+receipt was pending. The diagnostic process lacked Administrator rights.
+
+The GUI now waits for the first accepted inventory before evaluating host
+identity or invalidating saved validation. A completed empty scan still blocks
+missing members. In-progress write receipts identify the last intended command
+and mark its outcome unverified. Diagnostics also interpret older pending
+receipts this way while preserving their original bytes.
+All 889 tests passed on 2026-11-14, including startup, empty-inventory and
+interrupted-receipt regressions. Static checks and compilation passed.
 
 Live Host Preparation formatting acceptance and the dedicated human-reviewed
 pending-receipt resolution interface remain follow-up work.

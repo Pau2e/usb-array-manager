@@ -23,10 +23,15 @@ class MutationReceiptTests(unittest.TestCase):
     def test_intent_is_durable_before_format_and_final_outcome_correlates(self):
         session = start_logging(self.domain.root / "logs", install_hooks=False)
         self.addCleanup(session.close)
+        intent_message = (
+            "Intent recorded for Format-Volume NTFS. Outcome unverified. "
+            "Inspect the target before resuming an interrupted operation."
+        )
 
         def inspect_intent(*args, **kwargs):
             record = next(iter(self.journal.load()["operations"].values()))
             self.assertEqual(record["status"], "MUTATING")
+            self.assertEqual(record["recovery"], intent_message)
             self.assertEqual(record["steps"][-1]["command"], "Format-Volume NTFS")
             self.assertEqual(record["target_slot"], 1)
             self.assertEqual(record["session_id"], session.session_id)
@@ -41,12 +46,18 @@ class MutationReceiptTests(unittest.TestCase):
         events = [
             json.loads(line) for line in session.events_path.read_text().splitlines()
         ]
-        self.assertTrue(
-            any(
-                e["operation_id"] == record["operation_id"]
-                and e["event_type"] == "mutation_receipt"
+        self.assertEqual(
+            [
+                (e["result"], e["details"]["recovery"])
                 for e in events
-            )
+                if e["operation_id"] == record["operation_id"]
+                and e["event_type"] == "mutation_receipt"
+            ],
+            [
+                ("PRECHECK", "No storage command dispatched"),
+                ("MUTATING", intent_message),
+                ("SUCCEEDED", "Postconditions verified by production service"),
+            ],
         )
 
     def test_target_changed_during_stage_commit_aborts_before_dispatch(self):
@@ -98,11 +109,22 @@ class MutationReceiptTests(unittest.TestCase):
         self.domain.service.prepare(self.domain.confirmation)
         data = self.journal.load()
         record = next(iter(data["operations"].values()))
-        record.update(status="MUTATING", postcondition=None)
-        StateFile(self.journal.path).commit(data)
-        self.assertEqual(
-            MutationJournal(self.journal.path).summary()["status"], "NEEDS_REVIEW"
+        record.update(
+            status="MUTATING",
+            postcondition=None,
+            recovery="No storage command dispatched",
         )
+        StateFile(self.journal.path).commit(data)
+        original = self.journal.path.read_bytes()
+        summary = MutationJournal(self.journal.path).summary()
+        self.assertEqual(summary["status"], "NEEDS_REVIEW")
+        self.assertIn(
+            "Format-Volume NTFS. Outcome unverified.", summary["pending"][0]["recovery"]
+        )
+        self.assertEqual(
+            summary["pending"][0], summary["operations"][record["operation_id"]]
+        )
+        self.assertEqual(self.journal.path.read_bytes(), original)
 
     def test_corrupt_journal_blocks_before_format(self):
         for payload in (
@@ -118,11 +140,29 @@ class MutationReceiptTests(unittest.TestCase):
         domain = production.ProductionVhdxTests()
         domain.setUp()
         self.addCleanup(domain.doCleanups)
+        session = start_logging(domain.root / "logs", install_hooks=False)
+        self.addCleanup(session.close)
         result = domain.create()
         journal = MutationJournal(domain.root / "mutation_operations.json")
         record = next(iter(journal.load()["operations"].values()))
         self.assertEqual(record["status"], "SUCCEEDED")
         self.assertEqual(record["postcondition"]["state"], "READY")
+        events = [
+            json.loads(line) for line in session.events_path.read_text().splitlines()
+        ]
+        intents = [
+            e["details"]
+            for e in events
+            if e["operation_id"] == record["operation_id"]
+            and e["event_type"] == "mutation_receipt"
+            and e["result"] == "MUTATING"
+        ]
+        self.assertEqual(len(intents), len(record["steps"]))
+        for intent, step in zip(intents, record["steps"], strict=True):
+            self.assertIn(
+                f"Intent recorded for {step['command']}. Outcome unverified.",
+                intent["recovery"],
+            )
         self.assertEqual(
             len(
                 [s for s in record["steps"] if s["command"] == "create production VHDX"]

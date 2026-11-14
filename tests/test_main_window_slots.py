@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,16 +6,72 @@ from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication, QInputDialog
 
+from test_host_preparation import member
+from test_vhdx_validation_state import successful_validation
 from usb_array_manager.models.raid_backend import SUPPORTED
 from usb_array_manager.models.storage_device import StorageDevice
 from usb_array_manager.models.vhdx_probe import VhdxProbeResult
+from usb_array_manager.services.application_logging import start_logging
 from usb_array_manager.services.benchmark_store import BenchmarkStore
+from usb_array_manager.services.host_preparation import HostPreparationService, PreparationStore
 from usb_array_manager.services.raid10_plan_store import Raid10PlanStore
 from usb_array_manager.services.slot_store import SlotStore
 from usb_array_manager.ui.main_window import MainWindow
 
 
 class MainWindowSlotTests(unittest.TestCase):
+    def test_reserved_host_is_missing_only_after_a_completed_empty_inventory(self):
+        self.app = QApplication.instance() or QApplication([])
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        slots = SlotStore(root / "slots.json")
+        devices = [member(slot, "NTFS") for slot in range(1, 5)]
+        preparation = HostPreparationService(
+            slots, PreparationStore(root / "host_preparation.json"),
+            detector=lambda: devices, protected=(),
+        )
+        for device in devices:
+            slots.assign(device, device.slot)
+            preparation.recheck(device.slot)
+        preparation.record_validation(devices, successful_validation())
+        self.assertIsNotNone(preparation.store.load()["validation"])
+        (root / "production_vhdx.json").write_text("{}", encoding="utf-8")
+        session = start_logging(root / "logs", install_hooks=False)
+        self.addCleanup(session.close)
+        self.enterContext(patch("usb_array_manager.ui.main_window.QTimer.singleShot"))
+        for name, store in (
+            ("SlotStore", slots),
+            ("BenchmarkStore", BenchmarkStore(root / "benchmarks.json")),
+            ("Raid10PlanStore", Raid10PlanStore(root / "plan.json")),
+        ):
+            self.enterContext(patch(f"usb_array_manager.ui.main_window.{name}", return_value=store))
+
+        def missing_events():
+            events = map(json.loads, session.events_path.read_text(encoding="utf-8").splitlines())
+            return [event for event in events if event["slot"] == 1 and event["result"] == "NO MATCH"]
+
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window._reconciliation_timer.stop()
+        hosts = window._backend_tab.host_preparation
+        production = window._backend_tab.production_vhdx
+        epoch = window._inventory_epoch
+        window._inventory_scan_completed([], epoch - 1, background=True)
+        window._inventory_scan_failed("scan unavailable", epoch, background=True)
+        self.assertEqual(missing_events(), [])
+        self.assertIn("waiting for inventory", hosts.summary.text().lower())
+        self.assertIsNone(window._production_service.invalidated_temporary_proof)
+        self.assertEqual(production.snapshot["state"], "NEEDS REVIEW")
+        self.assertFalse(hosts.prepare_button.isEnabled())
+        self.assertFalse(production.create_button.isEnabled())
+
+        window._inventory_scan_completed([], epoch, background=False)
+        self.assertTrue(missing_events())
+        self.assertNotIn("waiting for inventory", hosts.summary.text().lower())
+        self.assertEqual(hosts.table.item(0, 6).text(), "BLOCKED")
+        self.assertIsNotNone(window._production_service.invalidated_temporary_proof)
+        self.assertFalse(hosts.prepare_button.isEnabled())
+        self.assertFalse(production.create_button.isEnabled())
+
     def test_assign_button_saves_selected_device(self) -> None:
         application = QApplication.instance() or QApplication([])
         device = StorageDevice(

@@ -24,6 +24,13 @@ def now():
     return datetime.now(UTC).isoformat()
 
 
+def _pending_recovery(command):
+    return (
+        f"Intent recorded for {command}. Outcome unverified. "
+        "Inspect the target before resuming an interrupted operation."
+    )
+
+
 class MutationJournal:
     def __init__(self, path):
         self.path = Path(path)
@@ -80,14 +87,24 @@ class MutationJournal:
         return data
 
     def summary(self):
-        data = self.load()
-        pending = [
-            r for r in data["operations"].values() if r["status"] not in TERMINAL
-        ]
+        operations = self.load()["operations"]
+        # Earlier MUTATING records retained their PRECHECK text. Present the
+        # durable intent to diagnostics without rewriting historical evidence.
+        for identifier, record in operations.items():
+            if (
+                record["status"] == "MUTATING"
+                and record["recovery"] == "No storage command dispatched"
+                and record["steps"]
+            ):
+                operations[identifier] = {
+                    **record,
+                    "recovery": _pending_recovery(record["steps"][-1]["command"]),
+                }
+        pending = [r for r in operations.values() if r["status"] not in TERMINAL]
         return {
             "status": "NEEDS_REVIEW" if pending else "CLEAR",
             "pending": pending,
-            "operations": data["operations"],
+            "operations": operations,
         }
 
 
@@ -112,6 +129,7 @@ class Receipt:
     def step(self, command, proof, *, result=None):
         # Save intent BEFORE native dispatch. A crash leaves MUTATING evidence.
         self.record["status"] = "MUTATING"
+        self.record["recovery"] = _pending_recovery(command)
         self.record["authorization_result"] = "VALIDATED_BY_PRODUCTION_SERVICE"
         self.record["steps"].append(
             {

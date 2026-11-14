@@ -309,6 +309,7 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._rescan_requested = False
         self._native_filter_installed = False
+        self._inventory_received = False
         self._connected_devices: list[StorageDevice] = []
         self._slot_store = SlotStore()
         self._preparation_service = HostPreparationService(
@@ -594,6 +595,7 @@ class MainWindow(QMainWindow):
             self._host_validation_at = None
             self._log('Inventory safety change', '; '.join(changes))
         self._connected_devices = devices
+        self._inventory_received = True
         self._production_scan_pending = self._production_service.manifest.path.exists() and (not background or bool(changes))
         try:
             displayed_devices = self._slot_store.reconcile(devices)
@@ -618,7 +620,6 @@ class MainWindow(QMainWindow):
         self._model.set_devices(displayed_devices)
         self._benchmark_model.set_devices(displayed_devices)
         self._backend_tab.set_devices(displayed_devices)
-        self._refresh_host_preparation()
         self._install_benchmark_buttons()
         updated_at = QDateTime.currentDateTime().toString("HH:mm:ss")
         disconnected_count = sum(
@@ -1066,6 +1067,12 @@ class MainWindow(QMainWindow):
         return assessments
 
     def _refresh_host_preparation(self) -> None:
+        production_page = self._backend_tab.production_vhdx
+        if self._production_service.manifest.path.exists() and production_page.snapshot["state"] == "NOT CREATED":
+            production_page.set_snapshot(dict(state="NEEDS REVIEW", created=0, verified=0, detached=0,
+                message="Production manifest found; read-only host/file inspection pending. No automatic attachment."))
+        if not self._inventory_received:
+            return  # Only a completed scan can establish that a reserved device is missing.
         page = self._backend_tab.host_preparation
         devices = self._connected_devices
         rows = {}
@@ -1120,7 +1127,6 @@ class MainWindow(QMainWindow):
         page.set_health_diagnostics(health_diagnostics)
         page.set_busy(self._storage_job_active())
         page.set_scanning(self._inventory_blocks_actions())
-        production_page = self._backend_tab.production_vhdx
         self._production_service.preparation = self._preparation_service
         hosts_ready = self._production_service.observe(devices)
         eligible, reason = self._production_service.gate(devices)
@@ -1128,9 +1134,6 @@ class MainWindow(QMainWindow):
         if production_page.snapshot.get("verified") and not self._production_service.verified_generation:
             production_page.set_snapshot(dict(production_page.snapshot, state="STALE", verified=0,
                 message="Production verification invalidated by changed host/safety evidence; explicit re-verification required."))
-        if self._production_service.manifest.path.exists() and production_page.snapshot["state"] == "NOT CREATED":
-            production_page.set_snapshot(dict(state="NEEDS REVIEW", created=0, verified=0, detached=0,
-                message="Production manifest found; read-only host/file inspection pending. No automatic attachment."))
         production_page.set_busy(self._storage_job_active(), scanning=self._inventory_blocks_actions())
         preview = production_page.render_preview(plan.preview)
         self._backend_tab.production_readiness.commands.setPlainText(preview)
