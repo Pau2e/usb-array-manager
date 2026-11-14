@@ -19,6 +19,7 @@ from usb_array_manager.services.production_vhdx import (
 )
 from usb_array_manager.services.state_file import StateError, StateFile
 from usb_array_manager.services.raid10_plan_store import Raid10PlanStore
+from usb_array_manager.services.vhdx_write_target import VHDX_IMAGE_ID_KIND
 
 STAGES = (
     "PRECHECK", "ATTACHED", "POOL_CREATED", "MIRROR_CREATED", "DISK_INITIALIZED",
@@ -290,6 +291,7 @@ class StorageDeploymentService:
                     raise DeploymentError("Insufficient conservative mirror capacity.")
                 payload = dict(
                     deployment_id=identifier, pool_name="USBArray-" + identifier,
+                    image_identity_kind=VHDX_IMAGE_ID_KIND,
                     mirror_name="USBMirror-" + identifier, label="USBArray",
                     size=size, geometry=dict(resiliency="Mirror", copies=2, columns=2, provisioning="Fixed"),
                     manifest_digest=digest(data), fingerprints=self._fingerprints(),

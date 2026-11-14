@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import test_production_windows as production_windows
+import test_vhdx_identity_namespace as identity_namespace
+from usb_array_manager.services.production_vhdx import ProductionError
 from usb_array_manager.services.production_windows import AttachParameters, ps_quote
 from usb_array_manager.services.storage_deployment_windows import (
     COMMON, MUTATION, WindowsDeploymentRunner,
@@ -15,6 +17,53 @@ from usb_array_manager.services.vhdx_probe import ELIGIBILITY_PROBE_BYTES
 
 
 class DeploymentWindowsTests(unittest.TestCase):
+    def owned_runner(self):
+        fixture = identity_namespace.VhdxIdentityNamespaceTests()
+        fixture.setUp()
+        runner = object.__new__(WindowsDeploymentRunner)
+        runner.__dict__.update(fixture.runner.__dict__)
+        runner.handles = {production_windows.PATH: fixture.handle}
+        runner.files = {}
+        key = dict(volume_serial=12, file_index=34, created=56)
+        runner._file_handle = Mock(return_value=(123, key))
+        member = dict(
+            path=production_windows.PATH, logical_bytes=8192 * 1024**2,
+            ownership=dict(file_key=key, image_id=fixture.stable),
+        )
+        return fixture, runner, member
+
+    def test_deployment_accepts_write_identifier_change_with_exact_stable_ownership(self):
+        fixture, runner, member = self.owned_runner()
+        self.assertNotEqual(fixture.stable, fixture.written)
+        runner.assert_owned(member)
+        fixture.info_ids[2] = "11111111-2222-4333-8444-555555555555"
+        runner.assert_owned(member)
+        self.assertNotIn(2, [call.args[1] for call in runner._info.call_args_list])
+
+    def test_deployment_rejects_changed_stable_id_file_key_or_size(self):
+        for change in ("stable_id", "file_key", "size"):
+            fixture, runner, member = self.owned_runner()
+            if change == "stable_id":
+                fixture.info_ids[14] = fixture.written
+            elif change == "file_key":
+                runner._file_handle.return_value = (123, dict(volume_serial=12, file_index=99, created=56))
+            else:
+                member["logical_bytes"] += 1024**3
+            with self.subTest(change=change), self.assertRaises(ProductionError):
+                runner.assert_owned(member)
+
+    def test_deployment_missing_stable_id_never_falls_back(self):
+        fixture, runner, member = self.owned_runner()
+        original = runner._info.side_effect
+        def missing(handle, version):
+            if version == 14:
+                raise OSError("Stable identity unavailable")
+            return original(handle, version)
+        runner._info.side_effect = missing
+        with self.assertRaises(OSError):
+            runner.assert_owned(member)
+        self.assertNotIn(2, [call.args[1] for call in runner._info.call_args_list])
+
     def run_powershell(self, script):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "test.ps1"

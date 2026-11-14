@@ -18,7 +18,7 @@ import uuid
 from ctypes import wintypes as W
 from pathlib import Path
 
-from usb_array_manager.services.application_logging import logged_operation, run_logged
+from usb_array_manager.services.application_logging import logged_operation, run_logged, safety_event, log_event
 
 from usb_array_manager.services.production_vhdx import ProductionError, token
 
@@ -575,6 +575,17 @@ foreach($path in $protected){
             or not info["dynamic"]
             or not info["vhdx"]
         ):
+            evidence = dict(
+                path=str(path), expected_file_key=expected["file_key"], observed_file_key=key,
+                expected_image_id=expected["image_id"], observed_image_id=info["image_id"],
+                image_id_kind=info.get("image_id_kind", "GET_VIRTUAL_DISK_INFO_IDENTIFIER"),
+                expected_logical_bytes=member["logical_bytes"],
+                observed_logical_bytes=info["logical_bytes"],
+                dynamic=info["dynamic"], vhdx=info["vhdx"],
+            )
+            log_event("Production ownership mismatch", json.dumps(evidence, sort_keys=True))
+            safety_event("identity_conflict", slot=member.get("slot"),
+                         precondition="production_file_ownership", result="blocked", details=evidence)
             raise ProductionError(
                 "Production file ownership/native identifier/logical size changed; review required."
             )

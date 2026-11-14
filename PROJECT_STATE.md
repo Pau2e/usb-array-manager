@@ -18,8 +18,19 @@ remaining work are in [the v0.8.4 report](docs/v0.8.4-report.md).
 Verification on 2026-11-15 covers 923 unique tests, focused deployment/receipt/UI
 regressions, static checks and compilation. Read-only live inspection confirms
 the required Storage command parameters and one healthy local subsystem.
-The real deployment remains NOT DEPLOYED and all existing PC JSON hashes are
-unchanged. The next acceptance step is the user's GUI-authorized hardware test.
+During development, the real deployment remained NOT DEPLOYED and all existing
+PC JSON hashes stayed unchanged.
+
+The user-authorized live attempt on 2026-11-15 reached verified POOL_CREATED,
+then stopped before mirror creation. Current state is RECOVERY REQUIRED.
+The deployment adapter had used Identifier (API version 2) for ownership;
+pool writes changed that value. Read-only inspection found the exact NTFS file
+keys, original VirtualDiskId (API version 14), sizes and VHDX types still matched
+all four authorized members. Deployment now reuses the existing stable-ID reader
+and records its namespace in new reviews. All ownership/exclusion checks remain
+required. The fix passed 23 focused tests, static checks and compilation.
+The partial pool and original deployment/operation evidence require human review
+before further storage mutation.
 
 ### v0.8.3 checkpoint
 

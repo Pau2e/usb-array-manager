@@ -293,6 +293,11 @@ ConvertTo-Json -InputObject $result -Depth 12 -Compress
 
 
 class WindowsDeploymentRunner(WindowsProductionRunner):
+    def _image_info(self, path):
+        # Pool writes can change Identifier (2). File ownership remains bound to
+        # the exact NTFS file key and the creation-time VirtualDiskId (14).
+        return self._probe_image_info(path)
+
     def environment(self):
         return self._query(COMMON + "\nEnvironment | ConvertTo-Json -Depth 12 -Compress")
 
