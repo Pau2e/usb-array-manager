@@ -48,6 +48,14 @@ Static checks, compilation and whitespace checks passed. An incomplete terminal
 receipt, changed history or restored old state cannot declare a successful
 continuation or authorize another dispatch.
 
+The deployment restart UI now defaults to the VHDX backend. Backend selection
+is available while idle even when deployment evidence blocks legacy probes,
+host preparation and production mutation. Actual active operations still lock
+selection. Regression tests reproduced both the frozen selector and incorrect
+startup default before the fix, then passed with legacy writes still disabled.
+All 67 focused deployment, startup, cleanup, production, batch and inventory UI
+tests passed after this correction, along with static checks and compilation.
+
 ### v0.8.3 checkpoint
 
 Existing human-confirmed host and production services now persist operation

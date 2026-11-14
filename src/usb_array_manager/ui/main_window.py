@@ -345,7 +345,10 @@ class MainWindow(QMainWindow):
             self._vhdx_backend.name: self._vhdx_backend,
         }
         self._raid_backend = windows_backend
-        self._selected_backend_name = windows_backend.name
+        self._selected_backend_name = (
+            self._vhdx_backend.name if self._deployment_service.store.path.exists()
+            else windows_backend.name
+        )
 
         self.setWindowTitle(f"USB Array Manager {__version__} — controlled deployment")
         self.setMinimumSize(1_050, 650)
@@ -960,7 +963,7 @@ class MainWindow(QMainWindow):
             self._inventory_epoch += 1
         legacy_busy = busy or self._deployment_service.store.path.exists()
         self._benchmarks_tab.set_operation_running(legacy_busy)
-        self._backend_tab.set_probe_running(legacy_busy)
+        self._backend_tab.set_probe_running(legacy_busy, backend_busy=busy)
         self._backend_tab.host_preparation.set_busy(legacy_busy)
         self._backend_tab.production_vhdx.set_busy(legacy_busy, scanning=self._inventory_blocks_actions())
         self._backend_tab.storage_deployment.set_busy(busy or self._inventory_blocks_actions())
@@ -1091,7 +1094,7 @@ class MainWindow(QMainWindow):
             self._backend_tab.production_vhdx.set_prerequisites(
                 False, "Deployment evidence exists. Use Storage Spaces deployment inspection."
             )
-            self._backend_tab.set_probe_running(True)
+            self._backend_tab.set_probe_running(True, backend_busy=self._storage_job_active())
             try:
                 recorded = self._deployment_service.store.load()["deployment"]
                 status = "RECORDED COMPLETE — live inspection required" if recorded and recorded["status"] == "COMPLETE" else "RECOVERY REQUIRED"

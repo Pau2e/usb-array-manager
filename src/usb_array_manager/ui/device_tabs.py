@@ -635,13 +635,15 @@ class BackendDeploymentTab(QWidget):
             self.vhdx_slot.setCurrentIndex(index)
         self._update_probe_controls()
 
-    def set_probe_running(self, running: bool) -> None:
+    def set_probe_running(self, running: bool, *, backend_busy: bool | None = None) -> None:
         self._probe_running = running
         self.cleanup_recheck_button.setEnabled(not running and not self._cleanup_recheck_running)
         self.probe_button.setEnabled(not running)
         self.probe_all_button.setEnabled(not running and self.vhdx_slot.count() == 4)
         self.vhdx_slot.setEnabled(not running)
-        self.backend_selector.setEnabled(not running)
+        # A recorded deployment blocks legacy probes, but backend selection is
+        # read-only navigation. Only an active operation needs to lock both.
+        self.backend_selector.setEnabled(not (running if backend_busy is None else backend_busy))
         self.performance_runs.setEnabled(not running)
         self._update_probe_controls()
 

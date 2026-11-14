@@ -10,6 +10,7 @@ from test_storage_deployment import FakeDeploymentRunner
 from usb_array_manager.services.storage_deployment import DeploymentConfirmation, StorageDeploymentService
 from usb_array_manager.services.raid10_plan_store import Raid10PlanStore
 from usb_array_manager.ui.storage_deployment import DeploymentDialog
+from usb_array_manager.ui.main_window import MainWindow
 
 
 class DeploymentUiTests(unittest.TestCase):
@@ -96,6 +97,50 @@ class DeploymentUiTests(unittest.TestCase):
         self.window._refresh_host_preparation()
         self.assertIn("RECOVERY REQUIRED", self.page.summary.text())
         self.assertFalse(self.page.review_button.isEnabled())
+        self.assertEqual(self.runner.mutations, calls)
+
+    def test_existing_deployment_allows_backend_selection_but_blocks_legacy_writes(self):
+        stop_after_verified_pool(self.service)
+        calls = list(self.runner.mutations)
+        self.window._refresh_host_preparation()
+        tab = self.window._backend_tab
+        self.assertTrue(tab.backend_selector.isEnabled())
+        tab.backend_selector.setCurrentText(self.window._vhdx_backend.name)
+        self.assertEqual(self.window._selected_backend_name, self.window._vhdx_backend.name)
+        self.assertFalse(tab.vhdx_panel.isHidden())
+        for busy in (True, False):
+            self.window._set_storage_controls_busy(busy)
+            self.assertEqual(tab.backend_selector.isEnabled(), not busy)
+            self.assertEqual(self.page.continue_button.isEnabled(), not busy)
+            self.assertFalse(tab.probe_button.isEnabled())
+            self.assertFalse(tab.probe_all_button.isEnabled())
+            self.assertFalse(tab.together_button.isEnabled())
+            self.assertFalse(tab.host_preparation.prepare_button.isEnabled())
+            self.assertFalse(tab.production_vhdx.create_button.isEnabled())
+            self.assertFalse(tab.production_vhdx.verify_button.isEnabled())
+        self.window._refresh_backend_assessments(set())
+        self.assertTrue(tab.backend_selector.isEnabled())
+        self.assertFalse(tab.probe_button.isEnabled())
+        self.assertEqual(self.runner.mutations, calls)
+
+    def test_restart_defaults_to_vhdx_backend_for_existing_deployment(self):
+        stop_after_verified_pool(self.service)
+        calls = list(self.runner.mutations)
+        with (
+            patch("usb_array_manager.ui.main_window.SlotStore", return_value=self.domain.slots),
+            patch("usb_array_manager.ui.main_window.QTimer.singleShot"),
+        ):
+            restarted = MainWindow()
+        self.addCleanup(restarted.close)
+        restarted._reconciliation_timer.stop()
+        tab = restarted._backend_tab
+        self.assertEqual(restarted._selected_backend_name, restarted._vhdx_backend.name)
+        self.assertEqual(tab.backend_selector.currentText(), restarted._vhdx_backend.name)
+        self.assertTrue(tab.backend_selector.isEnabled())
+        self.assertFalse(tab.vhdx_panel.isHidden())
+        self.assertTrue(tab.storage_deployment.continue_button.isEnabled())
+        self.assertFalse(tab.probe_button.isEnabled())
+        self.assertFalse(tab.host_preparation.prepare_button.isEnabled())
         self.assertEqual(self.runner.mutations, calls)
 
     def test_continuation_review_cancellation_and_distinct_phrase(self):
