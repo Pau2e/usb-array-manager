@@ -1162,7 +1162,17 @@ class MainWindow(QMainWindow):
         thread.finished.connect(self._production_finished)
         self._set_storage_controls_busy(True)
         if notify:
-            self._operation_feedback.begin(page.progress.text())
+            title = {
+                "inspect": "Production VHDX inspection",
+                "verify": "Production VHDX verification",
+                "create": "Production VHDX creation",
+                "resume": "Production VHDX resume",
+                "review": "Review production VHDX creation",
+                "review_resume": "Review production VHDX resume",
+                "review_new_set": "Review new production set",
+            }[operation]
+            self._operation_feedback.begin(title)
+            self._operation_feedback.update(page.progress.text())
         try:
             thread.start()
         except Exception as error:
@@ -1213,8 +1223,23 @@ class MainWindow(QMainWindow):
         snapshot = result
         self._backend_tab.production_vhdx.set_snapshot(snapshot)
         self._production_progress(snapshot.get("message", "Production file operation completed."))
+        if operation == "inspect":
+            success = snapshot["state"] == "NOT CREATED" or (
+                snapshot["state"] in {"READY", "STALE"}
+                and snapshot.get("inspection_complete") is True
+                and snapshot.get("created") == 4
+                and snapshot.get("detached") == 4
+                and snapshot.get("verification_available") is True
+            )
+        else:
+            success = (
+                snapshot["state"] == "READY"
+                and snapshot.get("verified") == 4
+                and snapshot.get("created") == 4
+                and snapshot.get("detached") == 4
+            )
         self._operation_feedback.result(
-            snapshot["state"] in {"READY", "NOT CREATED"}, self._backend_tab.production_vhdx.progress.text()
+            success, self._backend_tab.production_vhdx.progress.text()
         )
 
     def _production_failed(self, message):

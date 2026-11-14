@@ -100,3 +100,36 @@ class OperationFeedbackTests(unittest.TestCase):
                 fixture.finish()
             self.assertEqual(feedback.bar.value(), 0)
             sound.assert_called_once_with(False)
+
+    def test_owned_stale_set_passes_inspection_and_missing_file_still_warns(self):
+        from test_production_ui import ProductionWindowTests
+
+        fixture = ProductionWindowTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        domain, window = fixture.domain, fixture.window
+        domain.create()
+        window._production_service = domain.make_service()
+        domain.runner.calls.clear()
+        feedback = window._operation_feedback
+        with patch.object(feedback, "_play_sound") as sound:
+            window._inspect_production_files()
+            fixture.finish()
+            self.assertEqual(fixture.page.snapshot["state"], "STALE")
+            self.assertEqual(fixture.page.snapshot["verified"], 0)
+            self.assertEqual(feedback.bar.value(), 100)
+            feedback.dialog.setWindowTitle.assert_called_with("Production VHDX inspection")
+            self.assertIn(
+                "explicit verification required",
+                feedback.dialog.setInformativeText.call_args.args[0],
+            )
+            sound.assert_called_once_with(True)
+            self.assertFalse(any(c[0] in {"create", "attach", "detach"} for c in domain.runner.calls))
+            missing = next(iter(domain.runner.files))
+            domain.runner.files.pop(missing)
+            sound.reset_mock()
+            window._inspect_production_files()
+            fixture.finish()
+            self.assertEqual(fixture.page.snapshot["state"], "NEEDS REVIEW")
+            self.assertEqual(feedback.bar.value(), 0)
+            sound.assert_called_once_with(False)
