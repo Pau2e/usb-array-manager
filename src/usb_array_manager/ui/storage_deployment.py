@@ -1,0 +1,99 @@
+"""Review, explicit authorization and durable deployment status."""
+
+import json
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QDialog, QDialogButtonBox, QLabel, QLineEdit,
+    QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+)
+
+from usb_array_manager.services.storage_deployment import DeploymentConfirmation
+
+
+class DeploymentDialog(QDialog):
+    def __init__(self, review, parent=None):
+        super().__init__(parent)
+        self.review = review
+        self.setWindowTitle("Authorize Storage Spaces deployment")
+        self.resize(800, 650)
+        layout = QVBoxLayout(self)
+        description = QPlainTextEdit(review.describe())
+        description.setReadOnly(True)
+        layout.addWidget(description, 1)
+        self.acknowledge = QCheckBox(
+            "I authorize the listed four members, new pool, mirror, partition and NTFS format."
+        )
+        layout.addWidget(self.acknowledge)
+        layout.addWidget(QLabel("Type exactly " + review.phrase))
+        self.phrase = QLineEdit()
+        layout.addWidget(self.phrase)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.execute = buttons.addButton(
+            "Deploy and format the new mirror", QDialogButtonBox.ButtonRole.AcceptRole
+        )
+        self.execute.setAutoDefault(False)
+        self.execute.setEnabled(False)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        self.phrase.textChanged.connect(self._validate)
+        self.acknowledge.toggled.connect(self._validate)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _validate(self):
+        self.execute.setEnabled(
+            self.acknowledge.isChecked() and self.phrase.text() == self.review.phrase
+        )
+
+    def confirmation(self):
+        if not self.acknowledge.isChecked():
+            raise ValueError("Explicit deployment acknowledgement is required.")
+        return DeploymentConfirmation(self.review, self.phrase.text())
+
+
+class DeploymentPage(QWidget):
+    review_requested = Signal()
+    inspect_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        title = QLabel("Controlled Storage Spaces deployment")
+        title.setStyleSheet("font-weight: 700; font-size: 16px;")
+        layout.addWidget(title)
+        self.summary = QLabel("NOT DEPLOYED — review the exact four-member plan first.")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setPlainText(
+            "Requires four current-session verified production VHDXs, clear cleanup and trusted state.\n"
+            "Requested Mirror / 2 copies / 2 columns / Fixed. Actual geometry is verified before formatting.\n"
+            "Partial deployment requires human reconciliation. Persistent attachments are retained.\n"
+            "Reboot/reconnect recovery requires later human review."
+        )
+        layout.addWidget(self.details, 1)
+        self.review_button = QPushButton("Review exact four-member deployment plan…")
+        self.inspect_button = QPushButton("Inspect deployment state (read-only)")
+        self.review_button.clicked.connect(self.review_requested.emit)
+        self.inspect_button.clicked.connect(self.inspect_requested.emit)
+        layout.addWidget(self.review_button)
+        layout.addWidget(self.inspect_button)
+        self.progress = QLabel("No deployment operation started.")
+        self.progress.setWordWrap(True)
+        layout.addWidget(self.progress)
+        self.recorded = False
+
+    def set_busy(self, busy):
+        self.review_button.setEnabled(not busy and not self.recorded)
+        self.inspect_button.setEnabled(not busy)
+
+    def set_result(self, result):
+        recorded = result.get("recorded")
+        self.recorded = recorded is not None
+        stage = recorded.get("stage", "PRECHECK") if recorded else "PRECHECK"
+        pending = recorded.get("pending_stage") if recorded else None
+        self.summary.setText(f"{result['status']} — last verified stage {stage}" + (f"; pending {pending}" if pending else ""))
+        self.details.setPlainText(json.dumps(result, indent=2, sort_keys=True))
+        self.set_busy(False)

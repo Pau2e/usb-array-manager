@@ -1,0 +1,98 @@
+import time
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtWidgets import QDialog
+
+import test_production_ui as production_ui
+from test_storage_deployment import FakeDeploymentRunner
+from usb_array_manager.services.storage_deployment import DeploymentConfirmation, StorageDeploymentService
+from usb_array_manager.services.raid10_plan_store import Raid10PlanStore
+from usb_array_manager.ui.storage_deployment import DeploymentDialog
+
+
+class DeploymentUiTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = production_ui.ProductionWindowTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.domain = self.fixture.domain
+        self.domain.create()
+        Raid10PlanStore(self.domain.root / "raid10_plan.json").save(
+            self.domain.plan.pairs, saved_at=self.domain.plan.saved_at,
+        )
+        self.window = self.fixture.window
+        self.runner = FakeDeploymentRunner(self.domain.runner)
+        self.service = StorageDeploymentService(self.domain.service, runner_factory=lambda: self.runner)
+        self.window._deployment_service = self.service
+        self.page = self.window._backend_tab.storage_deployment
+        self.enterContext(patch("usb_array_manager.ui.operation_feedback.OperationFeedback._play_sound"))
+        self.enterContext(patch("usb_array_manager.ui.operation_feedback.QMessageBox"))
+
+    def finish(self):
+        deadline = time.monotonic() + 25
+        while self.window._storage_job_active() and time.monotonic() < deadline:
+            self.fixture.app.processEvents()
+            time.sleep(0.001)
+        self.fixture.app.processEvents()
+        self.assertFalse(self.window._storage_job_active())
+
+    def test_confirmation_requires_acknowledgement_and_plan_specific_phrase(self):
+        review = self.service.review()
+        dialog = DeploymentDialog(review, self.window)
+        self.addCleanup(dialog.close)
+        self.assertFalse(dialog.execute.isEnabled())
+        dialog.phrase.setText(review.phrase)
+        self.assertFalse(dialog.execute.isEnabled())
+        dialog.acknowledge.setChecked(True)
+        self.assertTrue(dialog.execute.isEnabled())
+        dialog.phrase.setText("DEPLOY STORAGE MIRROR")
+        self.assertFalse(dialog.execute.isEnabled())
+        self.assertEqual(self.runner.mutations, [])
+
+    def test_review_cancel_and_duplicate_dispatch_are_safe(self):
+        with (
+            patch("usb_array_manager.ui.main_window.DeploymentDialog") as dialog,
+            patch.object(self.service, "review", wraps=self.service.review) as review,
+        ):
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            self.page.review_button.click()
+            self.assertFalse(self.page.review_button.isEnabled())
+            self.window._review_storage_deployment()
+            self.finish()
+            review.assert_called_once()
+        self.assertEqual(self.runner.mutations, [])
+        self.assertFalse(self.service.store.path.exists())
+        self.assertIn("cancelled", self.page.progress.text())
+
+    def test_confirmed_flow_uses_service_worker_and_keeps_progress_until_finished(self):
+        with patch("usb_array_manager.ui.main_window.DeploymentDialog") as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            def confirmation():
+                review = dialog.call_args.args[0]
+                return DeploymentConfirmation(review, review.phrase)
+            dialog.return_value.confirmation.side_effect = confirmation
+            self.page.review_button.click()
+            self.finish()
+        self.assertIn("COMPLETE", self.page.summary.text())
+        self.assertEqual(self.service.store.load()["deployment"]["stage"], "FINAL_VERIFIED")
+        self.assertFalse(self.window._operation_feedback.active)
+        self.assertEqual(self.window._operation_feedback.bar.value(), 100)
+        self.assertFalse(self.page.review_button.isEnabled())
+        self.assertFalse(self.window._backend_tab.host_preparation.prepare_button.isEnabled())
+        self.assertFalse(self.window._backend_tab.production_vhdx.verify_button.isEnabled())
+        self.assertEqual(len(self.runner.mutations), 10)
+
+    def test_restart_page_uses_persisted_incomplete_state_without_dispatch(self):
+        review = self.service.review()
+        self.runner.fault = "POOL_CREATED"
+        with self.assertRaises(RuntimeError):
+            self.service.deploy(DeploymentConfirmation(review, review.phrase))
+        calls = list(self.runner.mutations)
+        self.window._deployment_failed("Interrupted deployment")
+        self.window._set_storage_controls_busy(False)
+        self.assertFalse(self.page.review_button.isEnabled())
+        self.window._refresh_host_preparation()
+        self.assertIn("RECOVERY REQUIRED", self.page.summary.text())
+        self.assertFalse(self.page.review_button.isEnabled())
+        self.assertEqual(self.runner.mutations, calls)

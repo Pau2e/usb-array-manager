@@ -35,8 +35,9 @@ from usb_array_manager.services.slot_store import (
 from usb_array_manager.services.state_file import observe_state_files
 from usb_array_manager.services.windows_cim import detect_usb_storage_devices
 from usb_array_manager.ui.inventory_refresh import observe_production_files
+from usb_array_manager.services.storage_deployment import StorageDeploymentService
 
-DIAGNOSTIC_COMMANDS = ("inventory", "identity", "health", "cleanup", "backend", "state", "summary", "operations")
+DIAGNOSTIC_COMMANDS = ("inventory", "identity", "health", "cleanup", "backend", "state", "summary", "operations", "deployment")
 
 
 def _error(error):
@@ -73,6 +74,7 @@ class RuntimeDiagnostics:
         self.manifest = ProductionManifest(self.state_dir / "production_vhdx.json")
         self.backend = VhdxStorageSpacesBackend()
         self.production = ProductionVhdxService(self.preparation, self.backend, self.plan_store.load, self.manifest)
+        self.deployment = StorageDeploymentService(self.production, plan_store=self.plan_store)
 
     def run(self, command: str) -> dict:
         if command not in DIAGNOSTIC_COMMANDS:
@@ -84,6 +86,8 @@ class RuntimeDiagnostics:
                 return self._state()
             if command == "cleanup":
                 return self._cleanup()
+            if command == "deployment":
+                return self.deployment.inspect()
             devices = detect_usb_storage_devices()
             if command == "inventory":
                 return {"devices": [asdict(d) for d in devices], "count": len(devices), "source": "live_windows"}
@@ -158,6 +162,16 @@ class RuntimeDiagnostics:
                 "last_recorded_measurements_by_slot": measured}
 
     def _backend(self, devices):
+        if self.deployment.store.path.exists():
+            deployed = self.deployment.inspect()
+            return {
+                "source": "storage_deployment_readonly",
+                "current_session_four_member_proof": False,
+                "assessments": [], "checks": [],
+                "host_preparation": {str(s): dict(zip(("status", "reason"), self.preparation.status(s, devices))) for s in range(1, 5)},
+                "production_gate": {"eligible": False, "reason": "Deployment evidence exists; use deployment diagnostics."},
+                "deployment": deployed,
+            }
         displayed = self.slots.reconcile(devices, persist=False)
         ambiguous = self.slots.ambiguous_slots(devices)
         plan = self.plan_store.load()
@@ -207,13 +221,19 @@ class RuntimeDiagnostics:
                     "omitted_records": len(current._root.get("results", {})) - len(current)}
 
         files = {}
-        for filename, path, read in (
+        sources = [
             ("slots.json", self.slots.path, slots),
             ("host_preparation.json", self.preparation.store.path, preparation),
             ("production_vhdx.json", self.manifest.path, production),
             ("raid10_plan.json", self.plan_store.path, lambda: {"plan": asdict(self.plan_store.load())}),
             ("benchmark_results.json", self.benchmarks.path, benchmarks),
-        ):
+        ]
+        if self.deployment.store.path.exists():
+            sources.append((
+                "storage_deployment.json", self.deployment.store.path,
+                lambda: {"deployment": self.deployment.store.load()["deployment"]},
+            ))
+        for filename, path, read in sources:
             try:
                 path.stat()
                 data = read()
@@ -237,8 +257,10 @@ class RuntimeDiagnostics:
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
             backend = {"error": _error(error)}
             gate = {"eligible": False, "reason": str(error)}
+        deployed = backend.get("deployment")
+        eligible = deployed["status"] == "COMPLETE" if deployed else gate["eligible"]
         return {
-            "status": "BLOCKED" if operations["status"] != "CLEAR" or cleanup["blocked"] or not gate["eligible"] or state["status"] == "INVALID" else "READY",
+            "status": "BLOCKED" if operations["status"] != "CLEAR" or cleanup["blocked"] or not eligible or state["status"] == "INVALID" else "READY",
             "operations": operations,
             "connected_devices": len(devices), "state": {name: v["status"] for name, v in state["files"].items()},
             "cleanup": {k: v for k, v in cleanup.items() if k != "records"},

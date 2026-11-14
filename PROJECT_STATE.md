@@ -2,7 +2,26 @@
 
 ## Current version
 
-**v0.8.3 — controlled write development checkpoint**
+**v0.8.4 — controlled Storage Spaces mirror deployment**
+
+The new deployment service reuses production VHDX ownership, physical identity,
+cleanup gates, revision-checked state and mutation receipts. GUI review and
+plan-specific human confirmation authorize a new pool, exact four-member
+membership, Mirror / 2 copies / 2 columns / Fixed, GPT partition and NTFS.
+Live postconditions and a disposable read/write verification precede COMPLETE.
+Persistent attachments survive application handle closure in the current
+Windows session. Partial operations retain evidence and require human review.
+
+Development uses mocked storage. The manual live-hardware acceptance plan and
+remaining work are in [the v0.8.4 report](docs/v0.8.4-report.md).
+
+Verification on 2026-11-15 covers 923 unique tests, focused deployment/receipt/UI
+regressions, static checks and compilation. Read-only live inspection confirms
+the required Storage command parameters and one healthy local subsystem.
+The real deployment remains NOT DEPLOYED and all existing PC JSON hashes are
+unchanged. The next acceptance step is the user's GUI-authorized hardware test.
+
+### v0.8.3 checkpoint
 
 Existing human-confirmed host and production services now persist operation
 intent/outcomes, enforce the temporary cleanup gate and expose pending receipts

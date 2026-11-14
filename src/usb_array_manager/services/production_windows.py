@@ -1,8 +1,8 @@
 """Windows production VHDX adapter. No DiskPart, format, partition or delete API.
 
-CreateVirtualDisk(flags=0) creates a new dynamic image. Session-owned native
-handles attach without permanent lifetime; closing the process cannot establish
-startup persistence. Get-Disk/Get-PhysicalDisk/Get-DiskImage are read only.
+CreateVirtualDisk(flags=0) creates a new dynamic image. Attachments normally
+follow session handles. Explicit deployment can retain an attachment beyond
+handle closure. Startup attachment is separate. Provider queries are read only.
 """
 
 from __future__ import annotations
@@ -287,8 +287,9 @@ class WindowsProductionRunner:
                 f"{action}: Windows error {error}: {C.FormatError(error).strip()}"
             )
 
-    def _query(self, script):
-        with tempfile.TemporaryDirectory(prefix="usb-production-readonly-") as folder:
+    def _query(self, script, *, mutation=False):
+        prefix = "usb-production-mutation-" if mutation else "usb-production-readonly-"
+        with tempfile.TemporaryDirectory(prefix=prefix) as folder:
             path = Path(folder) / "query.ps1"
             path.write_text(
                 "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n" + script,
@@ -306,12 +307,12 @@ class WindowsProductionRunner:
                 ],
                 capture_output=True,
                 check=False,
-                timeout=90,
+                timeout=300 if mutation else 90,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         if result.returncode:
             raise ProductionError(
-                "Read-only Windows verification failed: "
+                ("Windows storage mutation failed: " if mutation else "Read-only Windows verification failed: ")
                 + (result.stderr or result.stdout).decode("utf-8", errors="replace")
             )
         return json.loads(result.stdout.decode("utf-8-sig"))
@@ -582,7 +583,7 @@ foreach($path in $protected){
         return self._image_info(path)["attached"]
 
     @logged_operation
-    def attach(self, member):
+    def attach(self, member, *, permanent=False):
         self._enable_privilege()
         path = member["path"]
         self.assert_owned(member)
@@ -593,9 +594,10 @@ foreach($path in $protected){
         handle = self._open_image(path)
         self.handles[path] = handle
         params = AttachParameters(1, 0)
-        # NO_DRIVE_LETTER, no permanent lifetime. No initialize/partition/format.
+        # Deployment explicitly retains attachments after handle/process closure.
+        flags = 2 | (4 if permanent else 0)
         self._check(
-            self.virtual.AttachVirtualDisk(handle, None, 2, 0, C.byref(params), None),
+            self.virtual.AttachVirtualDisk(handle, None, flags, 0, C.byref(params), None),
             "Attach exact owned production VHDX",
         )
         self.owned_attachments.add(path)

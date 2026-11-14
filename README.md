@@ -3,7 +3,21 @@
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.
 
-## Version 0.8.3 — Controlled write development
+## Version 0.8.4 — Controlled Storage Spaces deployment
+
+The Storage Spaces deployment tab adds a human-confirmed path from four proven
+production VHDXs to a verified two-way mirror and NTFS volume. Review the exact
+members and capacity, acknowledge the operation and type its plan-specific phrase.
+The service checks actual pool membership and Mirror / 2 copies / 2 columns /
+Fixed geometry before formatting. Partial deployment retains durable recovery
+evidence and persistent attachments.
+
+Read-only deployment inspection is available through
+`py -3.12 -m usb_array_manager.diagnostics deployment`.
+See the [v0.8.4 report and manual acceptance plan](docs/v0.8.4-report.md).
+Live hardware deployment acceptance is the next human-authorized step.
+
+## Version 0.8.3 — Controlled write foundation
 
 Host preparation and production VHDX workflows retain their typed human
 confirmations and now save durable mutation receipts before dispatch. Cleanup

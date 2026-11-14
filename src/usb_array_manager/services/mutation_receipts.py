@@ -150,6 +150,20 @@ def mutation_step(command, proof, *, result=None):
     receipt.step(command, proof, result=result)
 
 
+def mutation_result(command_result, postcondition):
+    """Correlate a verified stage with its already-durable pre-dispatch intent."""
+    receipt = _active.get()
+    if receipt is None or not receipt.record["steps"]:
+        raise StateError("A durable mutation intent is required before recording its result.")
+    receipt.record["steps"][-1]["result"] = json.loads(json.dumps(
+        dict(command_result=command_result, postcondition=postcondition, status="VERIFIED")
+    ))
+    receipt.record["recovery"] = (
+        "Last stage verified; the operation still requires a successful terminal receipt."
+    )
+    receipt.save()
+
+
 def controlled_mutation(function):
     """Observe existing confirmations and checks without synthesizing authorization."""
 
@@ -174,6 +188,11 @@ def controlled_mutation(function):
             }
         )
         slot = getattr(getattr(authorization, "target", None), "slot", None)
+        deployment_path = preparation.store.path.parent / "storage_deployment.json"
+        if deployment_path.exists() and function.__qualname__ != "StorageDeploymentService.deploy":
+            raise StateError(
+                "Storage deployment evidence exists. Review deployment before changing host or production members."
+            )
         with (
             operation_context(function.__qualname__, slot=slot) as identifier,
             ProcessFileLock(journal.path.with_suffix(".operation.lock")),

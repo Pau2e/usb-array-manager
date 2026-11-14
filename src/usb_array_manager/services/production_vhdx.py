@@ -374,7 +374,8 @@ class ProductionVhdxService:
         self.invalidated_temporary_proof = None
 
     @safety_failure("production_authorization_blocked", precondition="production_prerequisites")
-    def prerequisites(self, devices, *, require_temporary=True, path_generation=None):
+    def prerequisites(self, devices, *, require_temporary=True, path_generation=None,
+                      require_creation_space=True):
         from usb_array_manager.services.probe_cleanup import ProbeCleanupGate
 
         ProbeCleanupGate(self.preparation.store).require_clear()
@@ -400,6 +401,8 @@ class ProductionVhdxService:
             "Free-space requirement",
             "Persistent volume identity",
         }
+        if not require_creation_space:
+            required.remove("Free-space requirement")
         if require_temporary:
             required |= {"Four-member VHDX validation", "Storage Spaces eligibility"}
         checks = {c.name: c for c in assessment.checks}

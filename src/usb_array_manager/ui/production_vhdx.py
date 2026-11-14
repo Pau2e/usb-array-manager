@@ -196,7 +196,9 @@ class ProductionVhdxPage(QWidget):
         self.progress.setWordWrap(True)
         layout.addWidget(self.progress)
         future = QLabel(
-            "Production deployment: PREVIEW ONLY\nStorage Spaces pool / mirrored virtual disk / final filesystem: NOT CREATED\nStartup auto-attach: NOT IMPLEMENTED"
+            "Storage Spaces pool / mirror / NTFS volume: use the Storage Spaces deployment tab.\n"
+            "Deployment requires a separate exact plan and typed confirmation.\n"
+            "Startup auto-attach: NOT IMPLEMENTED"
         )
         future.setWordWrap(True)
         layout.addWidget(future)

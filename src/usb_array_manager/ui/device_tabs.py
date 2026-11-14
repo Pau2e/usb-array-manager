@@ -239,11 +239,11 @@ class BackendDeploymentTab(QWidget):
         self._probe_running = False
         self._successful_probe_identities: dict[int, str] = {}
         self._device_identities: dict[int, str] = {}
-        title = QLabel("RAID backend capability and deployment dry run")
+        title = QLabel("RAID backend capability and controlled deployment")
         title.setStyleSheet("font-size: 18px; font-weight: 600;")
         safety = QLabel(
-            "Production deployment remains PREVIEW ONLY. Host preparation and production VHDX creation "
-            "require separate confirmation. The 8 GiB capability tests use temporary disks."
+            "Host preparation, production VHDX operations and Storage Spaces deployment require separate "
+            "human confirmation. The 8 GiB capability tests use temporary disks."
         )
         safety.setStyleSheet("color: #b00020; font-weight: 700;")
         safety.setWordWrap(True)
@@ -503,6 +503,11 @@ class BackendDeploymentTab(QWidget):
         self.workflow_tabs.addTab(self.host_preparation, "Host Preparation")
         self.production_vhdx = ProductionVhdxPage()
         self.workflow_tabs.addTab(self.production_vhdx, "Production VHDX files")
+        from usb_array_manager.ui.storage_deployment import DeploymentPage
+
+        self.storage_deployment = DeploymentPage()
+        self.workflow_tabs.addTab(self.storage_deployment, "Storage Spaces deployment")
+        self.workflow_tabs.currentChanged.connect(lambda _: self._render_prerequisite_summary())
 
         layout = QVBoxLayout(self)
         layout.addWidget(title)
@@ -570,7 +575,12 @@ class BackendDeploymentTab(QWidget):
                 if blocked else "Production prerequisites: READY"
             )
             detail = "\n".join(reasons)
-        self.explanation.setText(summary + "\nProduction deployment: PREVIEW ONLY")
+        deployment = (
+            "Storage Spaces deployment: HUMAN CONFIRMATION REQUIRED"
+            if self.workflow_tabs.currentWidget() is self.storage_deployment
+            else "Production deployment: PREVIEW ONLY"
+        )
+        self.explanation.setText(summary + "\n" + deployment)
         self.explanation.setStyleSheet("color: #b00020;" if blocked else "")
         self.explanation.setToolTip(detail)
 

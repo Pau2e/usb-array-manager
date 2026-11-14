@@ -102,6 +102,8 @@ from usb_array_manager.ui.raid10_planner_dialog import Raid10PlannerDialog
 from usb_array_manager.ui.vhdx_together_worker import VhdxTogetherThread
 from usb_array_manager.ui.inventory_refresh import InventorySnapshot, inventory_key, safety_key, observe_production_files, describe_safety_change
 from usb_array_manager.ui.operation_feedback import OperationFeedback
+from usb_array_manager.services.storage_deployment import StorageDeploymentService
+from usb_array_manager.ui.storage_deployment import DeploymentDialog
 
 
 class DeviceScanThread(QThread):
@@ -334,6 +336,10 @@ class MainWindow(QMainWindow):
             ProductionManifest(self._slot_store.path.parent / "production_vhdx.json"),
             detector=lambda: self._preparation_service.detector(),
         )
+        self._deployment_service = StorageDeploymentService(
+            self._production_service, plan_store=self._raid10_plan_store,
+        )
+        self._pending_deployment_review = None
         self._raid_backends = {
             windows_backend.name: windows_backend,
             self._vhdx_backend.name: self._vhdx_backend,
@@ -341,7 +347,7 @@ class MainWindow(QMainWindow):
         self._raid_backend = windows_backend
         self._selected_backend_name = windows_backend.name
 
-        self.setWindowTitle(f"USB Array Manager {__version__} — VHDX backend evaluation")
+        self.setWindowTitle(f"USB Array Manager {__version__} — controlled deployment")
         self.setMinimumSize(1_050, 650)
         self.resize(1_350, 780)
 
@@ -376,6 +382,8 @@ class MainWindow(QMainWindow):
         self._backend_tab.production_vhdx.resume_requested.connect(self._review_production_resume)
         self._backend_tab.production_vhdx.inspect_requested.connect(self._inspect_production_files)
         self._backend_tab.production_vhdx.verify_requested.connect(self._review_production_verification)
+        self._backend_tab.storage_deployment.review_requested.connect(self._review_storage_deployment)
+        self._backend_tab.storage_deployment.inspect_requested.connect(self._inspect_storage_deployment)
         self._backend_tab.performance_requested.connect(
             lambda slot: self._start_vhdx_probe(slot, performance=True)
         )
@@ -478,12 +486,16 @@ class MainWindow(QMainWindow):
         epoch = self._inventory_epoch
         service = self._production_service
         previous = self._last_production_observation
-        self._scan_thread.production_observer = lambda: observe_production_files(service.manifest, service.runner_factory, previous=previous)
+        self._scan_thread.production_observer = lambda: (
+            None if self._deployment_service.store.path.exists()
+            else observe_production_files(service.manifest, service.runner_factory, previous=previous)
+        )
         self._scan_thread.scan_succeeded.connect(lambda result: self._inventory_scan_completed(result, epoch, background))
         self._scan_thread.scan_failed.connect(lambda message: self._inventory_scan_failed(message, epoch, background))
         self._scan_thread.finished.connect(self._scan_finished)
         if not background:
             self._backend_tab.host_preparation.set_scanning(True)
+            self._backend_tab.storage_deployment.set_busy(True)
             self._backend_tab.production_vhdx.set_busy(self._storage_job_active(), scanning=True)
         self._scan_thread.start()
 
@@ -895,7 +907,7 @@ class MainWindow(QMainWindow):
     def _install_benchmark_buttons(self) -> None:
         self._benchmark_buttons.clear()
         action_column = self._benchmark_model.benchmark_action_column()
-        benchmark_running = self._storage_job_active()
+        benchmark_running = self._storage_job_active() or self._deployment_service.store.path.exists()
         for row in range(self._benchmark_model.rowCount()):
             device = self._benchmark_model.device_at(row)
             if (
@@ -945,10 +957,12 @@ class MainWindow(QMainWindow):
     def _set_storage_controls_busy(self, busy: bool) -> None:
         if busy:
             self._inventory_epoch += 1
-        self._benchmarks_tab.set_operation_running(busy)
-        self._backend_tab.set_probe_running(busy)
-        self._backend_tab.host_preparation.set_busy(busy)
-        self._backend_tab.production_vhdx.set_busy(busy, scanning=self._inventory_blocks_actions())
+        legacy_busy = busy or self._deployment_service.store.path.exists()
+        self._benchmarks_tab.set_operation_running(legacy_busy)
+        self._backend_tab.set_probe_running(legacy_busy)
+        self._backend_tab.host_preparation.set_busy(legacy_busy)
+        self._backend_tab.production_vhdx.set_busy(legacy_busy, scanning=self._inventory_blocks_actions())
+        self._backend_tab.storage_deployment.set_busy(busy or self._inventory_blocks_actions())
         self._refresh_button.setEnabled(not busy and self._scan_thread is None)
         self._assign_slot_button.setEnabled(False)
         if self._raid10_workspace is not None:
@@ -1069,6 +1083,27 @@ class MainWindow(QMainWindow):
         return assessments
 
     def _refresh_host_preparation(self) -> None:
+        if self._deployment_service.store.path.exists():
+            self._production_scan_pending = False
+            self._backend_tab.host_preparation.set_busy(True)
+            self._backend_tab.production_vhdx.set_busy(True)
+            self._backend_tab.production_vhdx.set_prerequisites(
+                False, "Deployment evidence exists. Use Storage Spaces deployment inspection."
+            )
+            self._backend_tab.set_probe_running(True)
+            try:
+                recorded = self._deployment_service.store.load()["deployment"]
+                status = "RECORDED COMPLETE — live inspection required" if recorded and recorded["status"] == "COMPLETE" else "RECOVERY REQUIRED"
+                self._backend_tab.storage_deployment.set_result(
+                    dict(status=status, recorded=recorded, live=None)
+                )
+            except Exception as error:
+                page = self._backend_tab.storage_deployment
+                page.recorded = True
+                page.summary.setText("RECOVERY REQUIRED — untrusted deployment state")
+                page.details.setPlainText(str(error))
+            self._backend_tab.storage_deployment.set_busy(self._storage_job_active())
+            return
         production_page = self._backend_tab.production_vhdx
         if self._production_service.manifest.path.exists() and production_page.snapshot["state"] == "NOT CREATED":
             production_page.set_snapshot(dict(state="NEEDS REVIEW", created=0, verified=0, detached=0,
@@ -1195,10 +1230,111 @@ class MainWindow(QMainWindow):
         self._start_production_worker("inspect", self._production_service.inspect, notify=notify)
 
     def _maybe_inspect_production(self):
+        if self._deployment_service.store.path.exists():
+            self._production_scan_pending = False
+            return
         if (self._production_scan_pending and not self._storage_job_active()
             and self._scan_thread is None and not self._closing):
             self._production_scan_pending = False
             self._inspect_production_files(notify=False)
+
+    def _review_storage_deployment(self):
+        self._selected_backend_name = self._vhdx_backend.name
+        self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
+        self._start_deployment_worker("review", self._deployment_service.review)
+
+    def _inspect_storage_deployment(self):
+        self._start_deployment_worker("inspect", self._deployment_service.inspect)
+
+    def _start_deployment_worker(self, action, function):
+        if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
+            return
+        self._deployment_service.production = self._production_service
+        self._deployment_service.preparation = self._preparation_service
+        self._pending_deployment_review = None
+        page = self._backend_tab.storage_deployment
+        thread = ProductionWorker("deployment-" + action, function, self)
+        self._production_thread = thread
+        thread.progress.connect(self._deployment_progress)
+        thread.completed.connect(lambda result: self._deployment_completed(action, result))
+        thread.failed.connect(self._deployment_failed)
+        thread.finished.connect(self._deployment_finished)
+        self._set_storage_controls_busy(True)
+        self._operation_feedback.begin("Storage Spaces " + action)
+        page.progress.setText("Starting " + action + "…")
+        try:
+            thread.start()
+        except Exception as error:
+            self._deployment_failed(str(error))
+            self._deployment_finished()
+
+    def _deployment_progress(self, report):
+        message = report.get("message", "") if isinstance(report, dict) else str(report)
+        self._backend_tab.storage_deployment.progress.setText(message)
+        self._operation_feedback.update(message)
+        self._log("Storage deployment", message)
+
+    def _deployment_completed(self, action, result):
+        page = self._backend_tab.storage_deployment
+        if action == "review":
+            self._pending_deployment_review = result
+            page.summary.setText("PRECHECK READY — exact four-member plan awaiting human confirmation")
+            page.details.setPlainText(result.describe())
+            self._operation_feedback.notify = False
+            self._operation_feedback.result(True, "Exact plan reviewed; awaiting human confirmation.")
+            return
+        if action == "deploy":
+            result = dict(status=result["status"], recorded=result, live=result["observed"], blockers=[])
+        page.set_result(result)
+        page.set_busy(True)
+        page.progress.setText(result["status"] + (" — " + "; ".join(result.get("blockers", [])) if result.get("blockers") else ""))
+        self._operation_feedback.result(result["status"] in {"COMPLETE", "NOT DEPLOYED"}, page.progress.text())
+
+    def _deployment_failed(self, message):
+        page = self._backend_tab.storage_deployment
+        if self._deployment_service.store.path.exists():
+            page.recorded = True
+            try:
+                recorded = self._deployment_service.store.load()["deployment"]
+                page.set_result(dict(status="RECOVERY REQUIRED", recorded=recorded,
+                                     live=None, blockers=[message]))
+            except Exception:
+                page.details.setPlainText(message)
+            page.set_busy(True)
+        page.progress.setText("Deployment requires review — " + message)
+        page.summary.setText("BLOCKED / RECOVERY REQUIRED")
+        self._operation_feedback.result(False, message)
+        self._log("Storage deployment failed", message)
+
+    def _deployment_finished(self):
+        thread, self._production_thread = self._production_thread, None
+        if thread:
+            thread.deleteLater()
+        self._operation_feedback.finish()
+        review, self._pending_deployment_review = self._pending_deployment_review, None
+        if review is not None and not self._closing:
+            self._production_review_active = True
+            self._set_storage_controls_busy(True)
+            QTimer.singleShot(0, lambda: self._confirm_storage_deployment(review))
+            return
+        self._set_storage_controls_busy(False)
+        if self._closing:
+            QTimer.singleShot(0, self.close)
+
+    def _confirm_storage_deployment(self, review):
+        dialog = DeploymentDialog(review, self)
+        try:
+            confirmation = dialog.confirmation() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        finally:
+            dialog.deleteLater()
+            self._production_review_active = False
+        self._set_storage_controls_busy(False)
+        if confirmation is not None and not self._closing:
+            self._start_deployment_worker(
+                "deploy", lambda log: self._deployment_service.deploy(confirmation, log)
+            )
+        else:
+            self._backend_tab.storage_deployment.progress.setText("Deployment confirmation cancelled.")
 
     def _production_progress(self, message):
         snapshot = None
@@ -2649,6 +2785,7 @@ class MainWindow(QMainWindow):
         self._scan_background = False
         if not background:
             self._backend_tab.host_preparation.set_scanning(False)
+            self._backend_tab.storage_deployment.set_busy(self._storage_job_active())
             self._backend_tab.production_vhdx.set_busy(self._storage_job_active(), scanning=False)
         self._refresh_button.setEnabled(not self._storage_job_active())
         if thread is not None:
