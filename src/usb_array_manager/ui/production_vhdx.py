@@ -142,6 +142,7 @@ class ProductionVhdxPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._busy = False
+        self._deployment_lock = ""
         self._scanning = False
         self._eligible = False
         self._hosts_ready = False
@@ -238,6 +239,11 @@ class ProductionVhdxPage(QWidget):
             else "production VHDXs created / found"
         )
         self.summary.setText(
+            f"Production state: {value['state']}\nCreation records unavailable; human review required."
+            if value.get("records_unavailable") else
+            f"Production state: {value['state']}\n{value.get('created', 0)}/4 creation records; "
+            "live pooled ownership and attachment are checked in Storage Spaces deployment."
+            if self._deployment_lock else
             f"Production state: {value['state']}\n{value.get('created', 0)}/4 {count_label}; "
             f"{value.get('verified', 0)}/4 verified this session; {value.get('detached', 0)}/4 detached cleanly / observed detached"
         )
@@ -263,7 +269,7 @@ class ProductionVhdxPage(QWidget):
                 "",
                 f"Slot {slot}: {status}",
                 f"Recorded operation state: {member.get('state', 'UNKNOWN')}",
-                f"Current file decision: {(observation or {}).get('reason', 'No mismatch observed' if observation else 'Inspection pending')}",
+                f"Current file decision: {(observation or {}).get('reason', 'Use deployment inspection for pooled ownership' if self._deployment_lock else 'No mismatch observed' if observation else 'Inspection pending')}",
                 f"Physical host serial: {host.get('serial', 'UNPROVEN')}",
                 f"Physical host identity: {host.get('physical', {})}",
                 f"Authoritative host volume: {member.get('host_volume')}",
@@ -275,11 +281,21 @@ class ProductionVhdxPage(QWidget):
                 f"Last recorded CanPool: {virtual.get('can_pool', 'NOT VERIFIED')}; recorded detach: {member.get('detach')}",
             ]
         self.details.setPlainText("\n".join(lines))
-        self.raw_manifest.setPlainText(json.dumps(manifest, indent=2, sort_keys=True))
+        self.raw_manifest.setPlainText(
+            "Manifest unavailable: " + value.get("message", "Human review required.")
+            if value.get("records_unavailable") else json.dumps(manifest, indent=2, sort_keys=True)
+        )
         self._update()
 
     def set_busy(self, busy, *, scanning=False):
         self._busy, self._scanning = busy, scanning
+        self._update()
+
+    def set_deployment_lock(self, reason):
+        self._deployment_lock = reason
+        self.inspect_button.setText(
+            "Inspect deployed members (read-only)" if reason else "Inspect production files (read-only)"
+        )
         self._update()
 
     def working(self, operation):
@@ -298,21 +314,22 @@ class ProductionVhdxPage(QWidget):
 
     def _update(self):
         available = not (self._busy or self._scanning)
+        writable = available and not self._deployment_lock
         self.new_set_button.setEnabled(
-            available and self._eligible and bool(self.snapshot.get("manifest"))
+            writable and self._eligible and bool(self.snapshot.get("manifest"))
             and (not self.snapshot.get("inspection_complete", False) or not self.snapshot.get("created"))
         )
         self.create_button.setEnabled(
-            available and self._eligible and self.snapshot["state"] == "NOT CREATED"
+            writable and self._eligible and self.snapshot["state"] == "NOT CREATED"
         )
         self.inspect_button.setEnabled(available)
         self.resume_button.setEnabled(
-            available
+            writable
             and self._eligible
             and self.snapshot.get("resume_available", False)
         )
         self.verify_button.setEnabled(
-            available
+            writable
             and self.snapshot.get(
                 "verification_available", self.snapshot["state"] in {"READY", "STALE"}
             )

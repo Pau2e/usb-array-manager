@@ -56,6 +56,31 @@ startup default before the fix, then passed with legacy writes still disabled.
 All 67 focused deployment, startup, cleanup, production, batch and inventory UI
 tests passed after this correction, along with static checks and compilation.
 
+The pooled-state presentation now distinguishes a deployment safety lock from
+an active worker. Host rows show accepted inventory as observations; the
+production page loads the validated manifest through the existing pure snapshot
+model and displays four recorded creations without claiming current ownership,
+detachment or CanPool. The shared header shows the recorded deployment stage,
+and read-only navigation/inspection leads to the deployment workflow. Corrupt
+evidence stays locked and cannot retain a continuation button from an older view.
+Eight additional regressions cover restart, idle/busy/scan transitions, unavailable
+evidence, navigation and presentation performing no state/storage writes.
+They also cover failure updating every panel immediately and inspection retaining
+an existing evidence block on continuation.
+
+Latest live log review found four connected hosts, four saved production creation
+records, 129 resolved cleanup records and no new mutation dispatch or exception.
+The original pool remains at RECOVERY REQUIRED / POOL_CREATED pending human review.
+
+Verification covers 952 unique cases across the 950-case full run and the final
+eight-case presentation run (six overlapping cases, two added after review).
+Two old tests needed maintenance: restart now injects the same production
+manifest/service, and host capability wording reflects implemented v0.8.4
+deployment with deferred startup recovery. Both passed after correction; the
+255-case group containing restart also passed in full on rerun. Static checks,
+compilation and visual inspection passed. Real host/manifest/deployment/receipt
+JSON hashes stayed unchanged.
+
 ### v0.8.3 checkpoint
 
 Existing human-confirmed host and production services now persist operation

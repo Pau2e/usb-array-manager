@@ -22,6 +22,12 @@ Its fresh plan and distinct CONTINUE phrase authorize only the remaining stages.
 The original failed receipt stays available and is linked to the successful
 continuation receipt. Uncertain later stages require human reconciliation.
 
+Once deployment evidence exists, legacy probes, host preparation and production
+file changes stay locked to protect its members. These locks do not indicate an
+active worker. Host inventory and saved production creation records remain
+visible; live pooled ownership/readiness is checked in the deployment workflow.
+Use **Open Storage Spaces deployment** from any backend workflow page.
+
 ## Version 0.8.3 — Controlled write foundation
 
 Host preparation and production VHDX workflows retain their typed human

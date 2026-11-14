@@ -92,12 +92,14 @@ class DeploymentPage(QWidget):
         layout.addWidget(self.progress)
         self.recorded = False
         self.continuable = False
+        self.continuation_blocker = ""
         self.continue_button.setEnabled(False)
 
     def set_busy(self, busy):
         self.review_button.setEnabled(not busy and not self.recorded)
         self.inspect_button.setEnabled(not busy)
-        self.continue_button.setEnabled(not busy and self.continuable)
+        self.continue_button.setEnabled(not busy and self.continuable and not self.continuation_blocker)
+        self.continue_button.setToolTip(self.continuation_blocker)
 
     def set_result(self, result):
         recorded = result.get("recorded")
@@ -107,6 +109,7 @@ class DeploymentPage(QWidget):
             and recorded.get("stage") == "POOL_CREATED"
             and recorded.get("pending_stage") is None
             and not recorded.get("continued_from")
+            and not self.continuation_blocker
         )
         stage = recorded.get("stage", "PRECHECK") if recorded else "PRECHECK"
         pending = recorded.get("pending_stage") if recorded else None

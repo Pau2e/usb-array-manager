@@ -128,6 +128,8 @@ class DeploymentUiTests(unittest.TestCase):
         calls = list(self.runner.mutations)
         with (
             patch("usb_array_manager.ui.main_window.SlotStore", return_value=self.domain.slots),
+            patch("usb_array_manager.ui.main_window.HostPreparationService", return_value=self.domain.preparation),
+            patch("usb_array_manager.ui.main_window.ProductionVhdxService", return_value=self.domain.service),
             patch("usb_array_manager.ui.main_window.QTimer.singleShot"),
         ):
             restarted = MainWindow()

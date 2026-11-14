@@ -677,7 +677,8 @@ class PreparationUiTests(unittest.TestCase):
         self.assertFalse(
             any("format all" in label or "deploy array" in label for label in labels)
         )
-        self.assertIn("NOT IMPLEMENTED IN THIS VERSION", page.capabilities.text())
+        self.assertIn("Storage Spaces deployment tab (typed confirmation)", page.capabilities.text())
+        self.assertIn("Startup attachment and reboot/reconnect recovery are not implemented", page.capabilities.text())
 
 
 class PreparationWindowTests(unittest.TestCase):

@@ -222,6 +222,7 @@ class LogsTab(QWidget):
 
 class BackendDeploymentTab(QWidget):
     backend_changed = Signal(str)
+    open_deployment_requested = Signal()
     probe_requested = Signal(int)
     probe_all_requested = Signal()
     together_requested = Signal()
@@ -237,6 +238,7 @@ class BackendDeploymentTab(QWidget):
         self._cleanup_blocker = ""
         self._cleanup_recheck_running = False
         self._probe_running = False
+        self._deployment_status = None
         self._successful_probe_identities: dict[int, str] = {}
         self._device_identities: dict[int, str] = {}
         title = QLabel("RAID backend capability and controlled deployment")
@@ -258,7 +260,8 @@ class BackendDeploymentTab(QWidget):
         status_row = QHBoxLayout()
         status_row.addWidget(QLabel("Backend:"))
         status_row.addWidget(self.backend_selector)
-        status_row.addWidget(QLabel("Backend capability:"))
+        self.status_caption = QLabel("Backend capability:")
+        status_row.addWidget(self.status_caption)
         status_row.addWidget(self.status)
         status_row.addStretch(1)
 
@@ -514,7 +517,26 @@ class BackendDeploymentTab(QWidget):
         layout.addWidget(safety)
         layout.addLayout(status_row)
         layout.addWidget(self.explanation)
+        self.deployment_banner = QLabel()
+        self.deployment_banner.setWordWrap(True)
+        self.deployment_banner.hide()
+        self.open_deployment_button = QPushButton("Open Storage Spaces deployment")
+        self.open_deployment_button.clicked.connect(self.open_deployment_requested.emit)
+        self.open_deployment_button.hide()
+        deployment_row = QHBoxLayout()
+        deployment_row.addWidget(self.deployment_banner, 1)
+        deployment_row.addWidget(self.open_deployment_button)
+        layout.addLayout(deployment_row)
         layout.addWidget(self.workflow_tabs, 1)
+
+    def set_deployment_status(self, status, stage):
+        self._deployment_status = (status, stage)
+        self.deployment_banner.setText(
+            f"{status} — last verified stage {stage}. Existing members are protected."
+        )
+        self.deployment_banner.show()
+        self.open_deployment_button.show()
+        self._render_prerequisite_summary()
 
     def set_assessments(
         self,
@@ -552,6 +574,19 @@ class BackendDeploymentTab(QWidget):
     def _render_prerequisite_summary(self) -> None:
         """Capability alone cannot establish current host preparation readiness."""
         assessment = self._current_assessment
+        self.status_caption.setText("Backend capability:")
+        if self._deployment_status and (assessment is None or assessment.backend_name == "VHDX-backed Storage Spaces"):
+            status, stage = self._deployment_status
+            self.status_caption.setText("Recorded deployment:")
+            self.status.setText(status)
+            self.status.setStyleSheet("color: #9a6700; font-size: 16px; font-weight: 700;")
+            self.explanation.setText(
+                f"{status} — last verified stage: {stage}. Legacy probes, host preparation and production changes are locked to protect existing members.\n"
+                "Open Storage Spaces deployment for live inspection and any separately confirmed continuation."
+            )
+            self.explanation.setStyleSheet("")
+            self.explanation.setToolTip("Recorded evidence only. Current ownership and readiness require deployment inspection/review.")
+            return
         blocked = False
         detail = ""
         if self._cleanup_blocker:
