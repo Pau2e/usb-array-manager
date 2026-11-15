@@ -1234,6 +1234,10 @@ class MainWindow(QMainWindow):
             tab.storage_deployment.continuable = False
             tab.storage_deployment.continuation_blocker = str(error)
         tab.production_vhdx.set_snapshot(snapshot)
+        tab.set_recorded_deployment(
+            recorded, status, stage,
+            blockers=(tab.storage_deployment.continuation_blocker,),
+        )
         tab.production_vhdx.progress.setText(self.DEPLOYMENT_LOCK_REASON)
         tab.production_vhdx.set_busy(busy, scanning=self._inventory_blocks_actions())
         if not busy:

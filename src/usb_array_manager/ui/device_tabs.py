@@ -239,6 +239,7 @@ class BackendDeploymentTab(QWidget):
         self._cleanup_recheck_running = False
         self._probe_running = False
         self._deployment_status = None
+        self._recorded_deployment = None
         self._successful_probe_identities: dict[int, str] = {}
         self._device_identities: dict[int, str] = {}
         title = QLabel("RAID backend capability and controlled deployment")
@@ -538,6 +539,50 @@ class BackendDeploymentTab(QWidget):
         self.open_deployment_button.show()
         self._render_prerequisite_summary()
 
+    def set_recorded_deployment(self, recorded, status, stage, *, blockers=()):
+        self._recorded_deployment = (recorded, status, stage, tuple(blockers))
+        self._render_recorded_deployment()
+
+    def _render_recorded_deployment(self):
+        if self._recorded_deployment is None or (
+            self._current_assessment is not None
+            and self._current_assessment.backend_name != "VHDX-backed Storage Spaces"
+        ):
+            return False
+        recorded, status, stage, blockers = self._recorded_deployment
+        if self._cleanup_blocker:
+            blockers = (*blockers, self._cleanup_blocker)
+        self.production_readiness.set_recorded_deployment(recorded, status, stage, blockers=blockers)
+        self.requirements.setHtml(self.production_readiness.details.toHtml())
+        self.preview.setPlainText(self.production_readiness.commands.toPlainText())
+        self.vhdx_panel.setTitle("Temporary VHDX capability probe — locked for existing deployment")
+        self.vhdx_probe_explanation.setText(
+            "Temporary probe results belong to this session. They do not describe the existing production pool. "
+            "Use Storage Spaces deployment for live inspection."
+        )
+        plan = (recorded or {}).get("authorized") or {}
+        members = plan.get("members") or {}
+        if not isinstance(members, dict):
+            members = {}
+        rows = [(slot, member) for slot, member in sorted(members.items()) if isinstance(member, dict)]
+        self.drive_table.setRowCount(len(rows))
+        for row, (slot, member) in enumerate(rows):
+            host = member.get("host_key") or {}
+            virtual = member.get("virtual_identity") or {}
+            host = host if isinstance(host, dict) else {}
+            virtual = virtual if isinstance(virtual, dict) else {}
+            logical = member.get("logical_bytes")
+            values = (f"Slot {slot}", "Storage Spaces managed", "Recorded VHDX member",
+                      str(host.get("serial", "Unavailable")), str(virtual.get("physical_unique_id", "Unavailable")),
+                      _capacity_text(logical) if type(logical) is int else "Unknown",
+                      "File Backed Virtual / VHDX", "N/A", "Live inspection required",
+                      "Recorded production file", "Live inspection required")
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(f"Recorded evidence only.\nHost: {member.get('host_volume')}\nVHDX: {member.get('path')}")
+                self.drive_table.setItem(row, column, item)
+        return True
+
     def set_assessments(
         self,
         assessments: dict[str, BackendAssessment],
@@ -557,6 +602,8 @@ class BackendDeploymentTab(QWidget):
 
     def _render_production_plan(self) -> None:
         self._render_prerequisite_summary()
+        if self._render_recorded_deployment():
+            return
         plan = self._production_plan
         if plan is None:
             return
@@ -935,6 +982,7 @@ class BackendDeploymentTab(QWidget):
             )
         self.requirements.setHtml("".join(sections))
         self.preview.setPlainText(assessment.dry_run_text)
+        self._render_recorded_deployment()
 
 
 def _capacity_text(value: int | None) -> str:

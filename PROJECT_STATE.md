@@ -81,6 +81,17 @@ deployment with deferred startup recovery. Both passed after correction; the
 compilation and visual inspection passed. Real host/manifest/deployment/receipt
 JSON hashes stayed unchanged.
 
+The Evaluation / deployment preview subpanes now use the same recorded-deployment
+projection. Readiness, requirements, member mapping and steps show the saved pool,
+requested geometry and explicit absence of verified mirror geometry at POOL_CREATED.
+Backend switches and old plan refreshes cannot replace this with the obsolete
+blank BLOCKED / PREVIEW ONLY display. Temporary probe history is identified as
+session-only and separate from the production pool. This changes presentation
+only; all mutation and confirmation services are unchanged.
+All 42 focused presentation/header/backend/cleanup/deployment UI tests passed,
+including three new nested-pane regressions. Static checks, compilation and
+rendered screenshot review passed.
+
 ### v0.8.3 checkpoint
 
 Existing human-confirmed host and production services now persist operation

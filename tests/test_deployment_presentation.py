@@ -195,3 +195,93 @@ class DeploymentPresentationTests(unittest.TestCase):
         self.assertNotIn("NOT CREATED", tab.production_vhdx.summary.text())
         self.assert_legacy_writes_locked(tab)
         self.assertEqual(self.runner.mutations, mutations)
+
+    def test_recorded_pool_populates_every_evaluation_subpane_without_live_readiness_claims(self):
+        tab = self.render()
+        data = self.service.store.load()["deployment"]
+        pool_id = data["identities"]["pool_id"]
+        before = {path: path.read_bytes() for path in self.domain.root.glob("*.json")}
+        storage_calls = list(self.domain.runner.calls)
+        mutations = list(self.runner.mutations)
+        self.window._refresh_host_preparation()
+        panes = (
+            tab.production_readiness.details.toPlainText(),
+            tab.production_readiness.commands.toPlainText(),
+            tab.requirements.toPlainText(),
+            tab.preview.toPlainText(),
+        )
+        self.assertIn("RECOVERY REQUIRED", tab.production_readiness.status.text())
+        self.assertIn("POOL_CREATED", tab.production_readiness.status.text())
+        for text in panes:
+            self.assertTrue(text.strip())
+            self.assertIn("POOL_CREATED", text)
+            self.assertIn(pool_id, text)
+            self.assertNotIn("PREVIEW ONLY", text)
+            self.assertNotIn("FUTURE", text)
+            self.assertNotIn("New-StoragePool", text)
+        layout = panes[0]
+        for word in ("Mirror", "Fixed", "Requested"):
+            self.assertIn(word, layout)
+        self.assertIn("not yet verified", layout.lower())
+        self.assertEqual(tab.drive_table.rowCount(), 4)
+        for row in range(4):
+            self.assertTrue(any(
+                tab.drive_table.item(row, column) is not None
+                and tab.drive_table.item(row, column).text().strip()
+                for column in range(tab.drive_table.columnCount())
+            ))
+        self.assert_legacy_writes_locked(tab)
+        self.assertEqual({path: path.read_bytes() for path in self.domain.root.glob("*.json")}, before)
+        self.assertEqual(self.domain.runner.calls, storage_calls)
+        self.assertEqual(self.runner.mutations, mutations)
+
+    def test_recorded_evaluation_survives_backend_switch_assessment_and_plan_refresh(self):
+        tab = self.render()
+        pool_id = self.service.store.load()["deployment"]["identities"]["pool_id"]
+        calls = list(self.runner.mutations)
+        for _ in range(2):
+            tab.backend_selector.setCurrentText("Windows Storage Spaces")
+            tab.backend_selector.setCurrentText(self.window._vhdx_backend.name)
+            self.window._refresh_backend_assessments(set())
+            tab._render_production_plan()
+            self.assertIn("RECOVERY REQUIRED", tab.production_readiness.status.text())
+            for text in (
+                tab.production_readiness.details.toPlainText(),
+                tab.production_readiness.commands.toPlainText(),
+                tab.requirements.toPlainText(),
+                tab.preview.toPlainText(),
+            ):
+                self.assertIn(pool_id, text)
+                self.assertNotIn("PREVIEW ONLY", text)
+                self.assertNotIn("New-StoragePool", text)
+            self.assertEqual(tab.drive_table.rowCount(), 4)
+            self.assert_legacy_writes_locked(tab)
+        self.assertEqual(self.runner.mutations, calls)
+
+    def test_untrusted_deployment_clears_old_evaluation_evidence_without_claiming_absence(self):
+        tab = self.render()
+        deployment = self.service.store.load()["deployment"]
+        pool_id = deployment["identities"]["pool_id"]
+        member_path = deployment["authorized"]["members"]["1"]["path"]
+        self.service.store.path.write_text("{untrusted deployment", encoding="utf-8")
+        before = {path: path.read_bytes() for path in self.domain.root.glob("*.json")}
+        calls = list(self.runner.mutations)
+        self.window._refresh_host_preparation()
+        tab._render_production_plan()
+        self.assertIn("RECOVERY REQUIRED", tab.production_readiness.status.text())
+        for text in (
+            tab.production_readiness.details.toPlainText(),
+            tab.production_readiness.commands.toPlainText(),
+            tab.requirements.toPlainText(),
+            tab.preview.toPlainText(),
+        ):
+            self.assertTrue(text.strip())
+            self.assertNotIn(pool_id, text)
+            self.assertNotIn(member_path, text)
+            self.assertNotIn("NOT CREATED", text)
+            self.assertNotIn("NOT DEPLOYED", text)
+        self.assertEqual(tab.drive_table.rowCount(), 0)
+        self.assertFalse(tab.storage_deployment.continue_button.isEnabled())
+        self.assert_legacy_writes_locked(tab)
+        self.assertEqual({path: path.read_bytes() for path in self.domain.root.glob("*.json")}, before)
+        self.assertEqual(self.runner.mutations, calls)
