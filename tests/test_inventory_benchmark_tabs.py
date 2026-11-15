@@ -149,7 +149,7 @@ class InventoryBenchmarkTabTests(unittest.TestCase):
         self.assertTrue(self.window._assign_slot_button.isEnabled())
 
     def test_current_runtime_package_and_project_versions_match(self):
-        self.assertEqual(__version__, "0.8.4")
+        self.assertEqual(__version__, "0.8.5")
         self.assertIn(f"USB Array Manager {__version__}", self.window.windowTitle())
         self.assertEqual(importlib.metadata.version("usb-array-manager"), __version__)
         project = Path(__file__).resolve().parents[1]

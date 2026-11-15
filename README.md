@@ -1,5 +1,21 @@
 # USB Array Manager
 
+## Version 0.8.5 — Restart / reconnect recovery
+
+Open **Backend / Deployment → Restart / reconnect recovery** to inspect the
+existing deployed array. Read-only discovery proves the original USB hosts,
+owned VHDXs and current native attachments, then verifies the same pool, mirror
+and NTFS volume. Changed disk numbers or display letters never choose a target.
+Detached original members require a separate reviewed, typed human confirmation.
+Recovery never creates or replaces an array, formats, repairs or deletes files.
+Interrupted operations remain blocked for human evidence reconciliation.
+
+Read-only commands: `usb-array-diagnostics recovery` and
+`usb-array-diagnostics disconnect-plan`. Safe disconnect is **preparation only**:
+no live detach/eject command is enabled. The array must remain connected until
+a safe hardware procedure is separately reviewed. Reboot/reconnect acceptance
+still requires a human-controlled live test; see [the v0.8.5 report](docs/v0.8.5-report.md).
+
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.
 

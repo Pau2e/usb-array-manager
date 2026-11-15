@@ -397,6 +397,14 @@ class MainWindow(QMainWindow):
         self._backend_tab.storage_deployment.continue_requested.connect(self._review_deployment_continuation)
         self._backend_tab.storage_deployment.revision_requested.connect(self._review_deployment_revision)
         self._backend_tab.storage_deployment.finalization_requested.connect(self._review_storage_finalization)
+        from usb_array_manager.services.array_recovery import ArrayRecoveryService
+        self._array_recovery_service = ArrayRecoveryService(self._deployment_service)
+        self._backend_tab.array_recovery.inspect_requested.connect(lambda: self._start_array_recovery('inspect'))
+        self._backend_tab.array_recovery.review_requested.connect(lambda: self._start_array_recovery('review'))
+        self._backend_tab.array_recovery.disconnect_requested.connect(lambda: self._start_array_recovery('disconnect'))
+        self._backend_tab.workflow_tabs.currentChanged.connect(
+            lambda _: self._start_array_recovery('inspect')
+            if self._backend_tab.workflow_tabs.currentWidget() is self._backend_tab.array_recovery else None)
         self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
         self._backend_tab.storage_deployment.attachment_resume_requested.connect(self._review_deployment_attachment_resume)
         self._backend_tab.storage_deployment.log_recovery_requested.connect(self._review_deployment_log_recovery)
@@ -983,6 +991,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.host_preparation.set_busy(busy)
         self._backend_tab.production_vhdx.set_busy(busy, scanning=self._inventory_blocks_actions())
         self._backend_tab.storage_deployment.set_busy(busy or self._inventory_blocks_actions())
+        self._backend_tab.array_recovery.set_busy(busy or self._inventory_blocks_actions())
         self._refresh_button.setEnabled(not busy and self._scan_thread is None)
         self._assign_slot_button.setEnabled(False)
         if self._raid10_workspace is not None:
@@ -1367,6 +1376,14 @@ class MainWindow(QMainWindow):
         self._open_storage_deployment()
         self._start_deployment_worker("finalization_review", self._deployment_service.review_finalization)
 
+    def _start_array_recovery(self, action):
+        if self._storage_job_active() or self._closing or self._inventory_blocks_actions():
+            return
+        service = self._array_recovery_service
+        function = {'inspect': service.inspect, 'review': service.review, 'disconnect': service.prepare_disconnect}[action]
+        self._backend_tab.workflow_tabs.setCurrentWidget(self._backend_tab.array_recovery)
+        self._start_deployment_worker('recovery_' + action, function)
+
     def _review_deployment_reattachment(self):
         self._open_storage_deployment()
         self._start_deployment_worker("reattach_review", self._deployment_service.review_reattachment)
@@ -1386,6 +1403,7 @@ class MainWindow(QMainWindow):
         self._deployment_service.preparation = self._preparation_service
         self._pending_deployment_review = None
         page = self._backend_tab.storage_deployment
+        self._recovery_worker_active = action.startswith('recovery_')
         thread = ProductionWorker("deployment-" + action, function, self)
         self._production_thread = thread
         thread.progress.connect(self._deployment_progress)
@@ -1419,6 +1437,13 @@ class MainWindow(QMainWindow):
 
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
+        if action.startswith('recovery_'):
+            self._pending_array_recovery_review = result if action == 'recovery_review' else None
+            if action != 'recovery_review':
+                self._backend_tab.array_recovery.set_result(result.get('result', result))
+            self._operation_feedback.result(action == 'recovery_review' or result['status'] in {'RECOVERED','READY TO REATTACH'},
+                                            'Recovery review ready' if action == 'recovery_review' else result['status'])
+            return
         if action in {"review", "continue_review", "revision_review", "finalization_review", "reattach_review", "attachment_resume_review", "log_recovery_review"}:
             self._pending_deployment_review = result
             page.summary.setText(
@@ -1471,6 +1496,12 @@ class MainWindow(QMainWindow):
         self._operation_feedback.result(logs_recovered or attached or result["status"] in {"COMPLETE", "NOT DEPLOYED"}, page.progress.text())
 
     def _deployment_failed(self, message):
+        if getattr(self, '_recovery_worker_active', False):
+            self._pending_array_recovery_review = None
+            self._backend_tab.array_recovery.set_result(dict(status='RECOVERY REQUIRED', slots={}, blockers=[message]))
+            self._operation_feedback.result(False, message)
+            self._log('Array recovery failed', message)
+            return
         page = self._backend_tab.storage_deployment
         if self._deployment_service.store.path.exists():
             self._refresh_recorded_deployment()
@@ -1501,6 +1532,23 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self._confirm_storage_deployment(review))
             return
         self._set_storage_controls_busy(False)
+        pending_recovery = getattr(self, '_pending_array_recovery_review', None)
+        self._pending_array_recovery_review = None
+        if pending_recovery is not None and not self._closing:
+            from usb_array_manager.ui.array_recovery import RecoveryDialog
+            self._production_review_active = True
+            self._set_storage_controls_busy(True)
+            dialog = RecoveryDialog(pending_recovery, self)
+            confirmation = None
+            try:
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    confirmation = dialog.confirmation()
+            finally:
+                dialog.deleteLater()
+                self._production_review_active = False
+                self._set_storage_controls_busy(False)
+            if confirmation is not None:
+                self._start_deployment_worker('recovery_execute', lambda log: self._array_recovery_service.recover(confirmation, log))
         if self._closing:
             QTimer.singleShot(0, self.close)
 

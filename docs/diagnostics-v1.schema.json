@@ -7,7 +7,7 @@
     "schema_version": {"const": 1},
     "app_version": {"type": "string"},
     "timestamp": {"type": "string", "format": "date-time"},
-    "command": {"enum": ["inventory", "identity", "health", "cleanup", "backend", "state", "summary", "operations", "deployment", null]},
+    "command": {"enum": ["inventory", "identity", "health", "cleanup", "backend", "state", "summary", "operations", "deployment", "vhdx-headers", "recovery", "disconnect-plan", null]},
     "risk": {"enum": ["READ_ONLY", null]},
     "session_id": {"type": ["string", "null"]},
     "operation_id": {"type": ["string", "null"]},

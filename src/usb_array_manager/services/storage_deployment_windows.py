@@ -482,6 +482,49 @@ ConvertTo-Json -InputObject @{
         """Read native file/image identity and current path without adopting attachments."""
         return self._prove_images(members, previous, refresh=False)
 
+    def rediscover_attachment(self, member, previous):
+        """Fresh native path + stable UniqueId proof, without adopting a detach handle."""
+        slot = str(member['slot'])
+        return self._prove_images({slot: member}, {slot: previous}, refresh=False, rediscover=True)[slot]
+
+    def validate_recovery_pool(self, plan, state, proof):
+        from usb_array_manager.services.deployment_attachment_staging import verify_staging_pool
+        observed = self.staging_pool(state['identities']['pool_id'])
+        if observed is None:
+            raise ProductionError('The discovered recovery pool disappeared.')
+        ids = list(map(token, observed['virtual_ids']))
+        if ids not in ([], [token(state['identities']['mirror_id'])]):
+            raise ProductionError('Unexpected mirror in the existing recovery pool.')
+        # The staging validator remains strict for original deployments. Recovery
+        # separately proves the existing mirror ID before reusing member checks.
+        stripped = dict(observed, virtual_ids=[])
+        verify_staging_pool(dict(backend_plan=plan, source=dict(pool_id=state['identities']['pool_id'])),
+                            state, proof, stripped, allow_empty_recovery=True)
+        mirror = None
+        if ids:
+            mirrors = self.recovery_mirrors(state['identities']['pool_id'])
+            if not isinstance(mirrors, list) or len(mirrors) != 1:
+                raise ProductionError('Existing recovery mirror is ambiguous.')
+            mirror = mirrors[0]
+            if (token(mirror['id']) != token(state['identities']['mirror_id'])
+                    or mirror['resiliency'] != 'Mirror' or mirror['copies'] != 2 or mirror['columns'] != 2
+                    or mirror['provisioning'] != 'Fixed' or mirror['size'] != plan['size']):
+                raise ProductionError('Existing recovery mirror geometry changed.')
+        return dict(pool=observed, mirror=mirror, volume=None)
+
+    def recovery_mirrors(self, pool_id):
+        """Read metadata without requiring a disk/volume from a partial mirror."""
+        return self._query(COMMON + '\n$wantedPoolId=' + ps_quote(pool_id) + r"""
+$pool=One @(Get-StoragePool | Where-Object {(Key $_.UniqueId) -eq (Key $wantedPoolId)}) 'existing recovery pool'
+$rows=@($pool | Get-VirtualDisk | ForEach-Object {
+    [pscustomobject]@{id=[string]$_.UniqueId; resiliency=[string]$_.ResiliencySettingName
+        copies=[int]$_.NumberOfDataCopies; columns=[int]$_.NumberOfColumns
+        provisioning=[string]$_.ProvisioningType; size=[uint64]$_.Size
+        health=[string]$_.HealthStatus; operational=@($_.OperationalStatus | ForEach-Object {[string]$_})}
+})
+ConvertTo-Json -InputObject $rows -Depth 8 -Compress
+""")
+
     def verify_recovered(self, member, result):
         """Reuse strict read-only post-replay proof before a later attachment."""
         from usb_array_manager.services.vhdx_log_recovery_windows import WindowsLogRecoveryRunner
@@ -504,7 +547,7 @@ ConvertTo-Json -InputObject @{
                     raise
                 time.sleep(0.5)
 
-    def _prove_images(self, members, previous, *, refresh):
+    def _prove_images(self, members, previous, *, refresh, rediscover=False):
         physical = self._query(
             "$ErrorActionPreference='Stop'\n"
             "@(Get-PhysicalDisk | ForEach-Object { [pscustomobject]@{ "
@@ -531,16 +574,16 @@ ConvertTo-Json -InputObject @{
             if refresh and not matches:
                 raise AttachmentDiscoveryPending("Waiting for the exact newly attached Storage UniqueId.")
             if len(matches) != 1 or (
-                (not refresh and token(matches[0]["object_id"]) != token(expected["physical_object_id"]))
+                (not refresh and not rediscover and token(matches[0]["object_id"]) != token(expected["physical_object_id"]))
                 or token(buffer.value) != token(r"\\.\PhysicalDrive" + matches[0]["device_id"])
                 or matches[0]["bus"].replace(" ", "") != "FileBackedVirtual"
                 or matches[0]["health"] != "Healthy"
             ):
                 raise ProductionError("Deployed file/native attachment/Storage UniqueId relationship changed.")
-            if refresh:
+            if refresh or rediscover:
                 if (token(expected["physical_unique_id"]) != token(member["virtual_identity"]["physical_unique_id"])
                     or not matches[0]["object_id"] or matches[0]["size"] != member["logical_bytes"]
-                    or token(self._physical_path(member["path"])) != token(buffer.value)):
+                    or (refresh and token(self._physical_path(member["path"])) != token(buffer.value))):
                     raise ProductionError("New attachment ownership, size or native handle relationship is unproven.")
                 result[slot] = dict(expected, physical_object_id=matches[0]["object_id"],
                                     physical_device_id=matches[0]["device_id"], disk_number=int(matches[0]["device_id"]),

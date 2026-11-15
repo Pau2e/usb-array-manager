@@ -309,6 +309,7 @@ def controlled_mutation(function):
         deployment_path = preparation.store.path.parent / "storage_deployment.json"
         if deployment_path.exists() and function.__qualname__ not in {
             "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members", "StorageDeploymentService.resume_attachments", "StorageDeploymentService.recover_logs", "StorageDeploymentService.finalize_deployment",
+            "ArrayRecoveryService.recover",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."

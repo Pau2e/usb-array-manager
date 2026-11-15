@@ -511,6 +511,9 @@ class BackendDeploymentTab(QWidget):
 
         self.storage_deployment = DeploymentPage()
         self.workflow_tabs.addTab(self.storage_deployment, "Storage Spaces deployment")
+        from usb_array_manager.ui.array_recovery import RecoveryPage
+        self.array_recovery = RecoveryPage()
+        self.workflow_tabs.addTab(self.array_recovery, 'Restart / reconnect recovery')
         self.workflow_tabs.currentChanged.connect(lambda _: self._render_prerequisite_summary())
 
         layout = QVBoxLayout(self)

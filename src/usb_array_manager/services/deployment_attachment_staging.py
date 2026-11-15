@@ -39,7 +39,7 @@ def _missing_alias(object_id):
     return token(match.group(1)) if match else None
 
 
-def verify_staging_pool(plan, d, proof, observation):
+def verify_staging_pool(plan, d, proof, observation, *, allow_empty_recovery=False):
     """Verify exact live members and narrowly recognized missing-member rows.
 
     This permits continuing an already authorized attachment sequence. It does
@@ -54,7 +54,7 @@ def verify_staging_pool(plan, d, proof, observation):
     members, old = backend.get("members"), d.get("member_proof")
     _require(isinstance(members, dict) and set(members) == _SLOTS
              and isinstance(old, dict) and set(old) == _SLOTS
-             and bool(proof) and set(proof) <= _SLOTS,
+             and (bool(proof) or allow_empty_recovery is True) and set(proof) <= _SLOTS,
              "Attachment staging requires four recorded members and a nonempty attached subset.")
     ids = d.get("identities")
     pool_id = source.get("pool_id")
@@ -100,6 +100,9 @@ def verify_staging_pool(plan, d, proof, observation):
                  "Fresh attached-member addresses are duplicate.")
 
     rows = observation.get("members")
+    if not proof:
+        _require(allow_empty_recovery is True and isinstance(rows, list) and len(rows) == 4,
+                 "Empty recovery proof requires exactly four original missing-provider records.")
     _require(isinstance(rows, list) and len(proof) <= len(rows) <= 4,
              "Staging pool member count is unproven.")
     seen_slots, seen_ids, seen_objects, seen_devices = set(), set(), set(), set()

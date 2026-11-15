@@ -1,0 +1,74 @@
+"""Existing-array recovery UI; writes use the shared global storage worker."""
+import json
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QPushButton, QPlainTextEdit
+from usb_array_manager.ui.storage_deployment import DeploymentDialog
+from usb_array_manager.services.array_recovery import RecoveryConfirmation
+
+
+class RecoveryDialog(DeploymentDialog):
+    def __init__(self, review, parent=None):
+        # Use the established unchecked acknowledgement and exact phrase controls.
+        super().__init__(review, parent)
+        self.setWindowTitle('Authorize existing-array reattachment')
+        self.acknowledge.setText('I authorize attaching only the proven existing detached VHDXs. The existing array and data are retained.')
+        self.execute.setText('Reattach existing members')
+
+    def confirmation(self):
+        if not self.acknowledge.isChecked():
+            raise ValueError('Explicit recovery acknowledgement is required.')
+        result = RecoveryConfirmation(self.review, self.phrase.text())
+        result.check()
+        return result
+
+
+class RecoveryPage(QWidget):
+    inspect_requested = Signal()
+    review_requested = Signal()
+    disconnect_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        self.summary = QLabel('Existing array recovery — inspect live identities first.')
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        layout.addWidget(self.details, 1)
+        self.inspect_button = QPushButton('Inspect existing array (read-only)')
+        self.review_button = QPushButton('Review reattaching exact existing members…')
+        self.disconnect_button = QPushButton('Prepare safe disconnect (read-only; no detach)')
+        for button, signal in ((self.inspect_button, self.inspect_requested), (self.review_button, self.review_requested),
+                               (self.disconnect_button, self.disconnect_requested)):
+            button.clicked.connect(signal.emit)
+            layout.addWidget(button)
+        self.ready = False
+        self.set_busy(False)
+
+    def set_busy(self, busy):
+        self.inspect_button.setEnabled(not busy)
+        self.disconnect_button.setEnabled(not busy)
+        self.review_button.setEnabled(not busy and self.ready)
+
+    def set_result(self, result):
+        self.ready = result.get('status') == 'READY TO REATTACH' and not result.get('blockers')
+        lines = [result.get('status', 'RECOVERY REQUIRED')]
+        if 'disconnect' in result:
+            lines.insert(0, 'DISCONNECT PREPARATION ONLY — keep all USB members connected. No detach performed.')
+        for slot, row in result.get('slots', {}).items():
+            lines.append(f"Slot {slot}: USB {row['usb']} | VHDX {row['file']} | {row['attachment']} | identity {row['identity']}")
+        live = result.get('live') or {}
+        pool = live.get('pool') or {}
+        mirror = live.get('mirror') or {}
+        volume = live.get('volume') or {}
+        lines.append('Pool: ' + pool.get('health', 'NOT PROVEN') + ' | Mirror: ' + mirror.get('health', 'NOT PROVEN'))
+        lines.append('Final volume: ' + volume.get('filesystem', 'NOT PROVEN') + ' / ' + volume.get('health', 'NOT PROVEN')
+                     + (' / ' + volume['letter'] + ':' if volume.get('letter') else ''))
+        lines.append('Next action: review existing-member reattachment.' if self.ready else
+                     'Next action: no attachment needed.' if result.get('status') == 'RECOVERED' else
+                     'Next action: review blockers; no mutation is authorized.')
+        lines.extend(result.get('blockers', []))
+        self.summary.setText('\n'.join(lines))
+        self.details.setPlainText(json.dumps(result, indent=2, sort_keys=True))
+        self.set_busy(False)
