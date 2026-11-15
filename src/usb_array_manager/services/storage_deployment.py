@@ -228,6 +228,15 @@ def verify_observation(plan, state, observed, stage):
         raise DeploymentError("The final healthy mounted NTFS volume is unproven.")
 
 
+def verify_mirror_capacity(plan, observed):
+    capacity = observed.get("mirror_capacity")
+    if capacity is not None and (
+        not isinstance(capacity, dict) or capacity.get("supported") is not True
+        or capacity.get("requested") != plan["size"]
+    ):
+        raise DeploymentError("Requested mirror size is outside the provider's supported size bounds. A revised size requires a new human-authorized plan.")
+
+
 class StorageDeploymentService:
     def __init__(self, production, store=None, *, runner_factory=None, plan_store=None):
         from usb_array_manager.services.storage_deployment_windows import WindowsDeploymentRunner
@@ -417,6 +426,7 @@ class StorageDeploymentService:
                 runner.prove_images(plan["members"], d["member_proof"])
                 observed = runner.snapshot(plan, d)
                 verify_observation(plan, d, observed, "POOL_CREATED")
+                verify_mirror_capacity(plan, observed)
                 source.update(
                     boot_time=self._continuation_boot(runner, d),
                     state_revision=data["_state_revision"],
@@ -448,6 +458,7 @@ class StorageDeploymentService:
         runner.prove_images(plan["members"], data["deployment"]["member_proof"])
         observed = runner.snapshot(plan, data["deployment"])
         verify_observation(plan, data["deployment"], observed, "POOL_CREATED")
+        verify_mirror_capacity(plan, observed)
         if self._pool_observation_digest(observed) != binding.get("observed_digest"):
             raise DeploymentError("Live pool evidence changed after confirmation.")
 
@@ -530,7 +541,10 @@ class StorageDeploymentService:
                 if environment != dict(subsystem_id=plan["subsystem_id"], pools=plan["other_pools"]):
                     raise DeploymentError("Pool topology changed before pool creation.")
             else:
-                verify_observation(plan, d, runner.snapshot(plan, d), d["stage"])
+                observed = runner.snapshot(plan, d)
+                verify_observation(plan, d, observed, d["stage"])
+                if stage == "MIRROR_CREATED":
+                    verify_mirror_capacity(plan, observed)
             self._intent(data, stage, dict(authorized=plan, identities=d["identities"], member_proof=shared), log)
             self._revalidate(plan, runner, allowed=allowed)
             runner.prove_images(plan["members"], shared)
@@ -641,8 +655,17 @@ class StorageDeploymentService:
                 live = dict(observation_error=str(error))
             finally:
                 runner.close()
-            return dict(status="RECOVERY REQUIRED", recorded=d, live=live,
-                        blockers=["Deployment has no proven successful terminal state. Candidate observations require human ownership review."])
+            blockers = ["Deployment has no proven successful terminal state. Candidate observations require human ownership review."]
+            for candidate in live.get("pool_candidates", []):
+                capacity = candidate.get("mirror_capacity") or {}
+                if token(candidate.get("id")) == token(d["identities"].get("pool_id")) and capacity.get("supported") is False:
+                    blockers.append(
+                        "Mirror capacity precheck: requested " + gib(d["authorized"]["size"])
+                        + "; provider maximum " + gib(capacity.get("maximum"))
+                        + "; increment " + gib(capacity.get("divisor"))
+                        + ". Revised size needs a new human-authorized plan. " + str(capacity.get("query_error", ""))
+                    )
+            return dict(status="RECOVERY REQUIRED", recorded=d, live=live, blockers=blockers)
         journal = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").summary()
         receipt = journal["operations"].get(d["operation_id"])
         if (journal["pending"] or not receipt or receipt["status"] != "SUCCEEDED"

@@ -92,6 +92,23 @@ All 42 focused presentation/header/backend/cleanup/deployment UI tests passed,
 including three new nested-pane regressions. Static checks, compilation and
 rendered screenshot review passed.
 
+The human-confirmed continuation on 2026-11-15 at 08:33 Bangkok failed in
+New-VirtualDisk with Not Supported / insufficient eligible resources. Read-only
+inspection found the same healthy four-member pool and zero virtual disks.
+Get-VirtualDiskSupportedSize reports Mirror minimum 2 GiB, maximum 48 GiB and
+2 GiB increment, while the authorized request is 50 GiB. These are provider size
+bounds, not proof that a particular 48 GiB two-column geometry will succeed.
+Deployment now checks these bounds before mirror intent/dispatch and again in
+the native command boundary. Recovery inspection exposes the bounds and reason.
+It never shrinks the authorized request automatically. The live pending mirror
+intent and both historical operations remain unchanged. A human-reviewed revised
+plan/reconciliation workflow for this later failed continuation remains required;
+the existing original-pool continuation cannot be reused for this state.
+Capacity-gate verification passed all 958 tests (277/426/255 isolated groups),
+44 focused cases, static checks and compilation. The user selected preparation
+of a revised 48 GiB plan for a new GUI confirmation; implementation of that
+explicit recovery/review flow follows this capacity checkpoint.
+
 ### v0.8.3 checkpoint
 
 Existing human-confirmed host and production services now persist operation

@@ -108,6 +108,30 @@ function ResolveMirror($plan,$ids,$pool) {
     }
     return $v
 }
+function MirrorCapacity($pool,$plan) {
+    $s=One @($pool | Get-VirtualDiskSupportedSize -ResiliencySettingName Mirror) 'mirror supported size'
+    if($null -eq $s.VirtualDiskSizeMin -or $null -eq $s.VirtualDiskSizeMax -or
+       $null -eq $s.VirtualDiskSizeDivisor -or [uint64]$s.VirtualDiskSizeMin -eq 0 -or
+       [uint64]$s.VirtualDiskSizeMax -lt [uint64]$s.VirtualDiskSizeMin -or
+       [uint64]$s.VirtualDiskSizeDivisor -eq 0){throw 'Mirror capacity evidence unavailable'}
+    $requested=[uint64]$plan.size
+    $supported=($requested -ge [uint64]$s.VirtualDiskSizeMin -and
+        $requested -le [uint64]$s.VirtualDiskSizeMax -and
+        ($requested % [uint64]$s.VirtualDiskSizeDivisor) -eq 0)
+    return [pscustomobject]@{
+        requested=$requested; minimum=[uint64]$s.VirtualDiskSizeMin
+        maximum=[uint64]$s.VirtualDiskSizeMax; divisor=[uint64]$s.VirtualDiskSizeDivisor
+        supported=$supported
+        scope='Provider Mirror size bounds only; exact requested geometry still requires live verification'
+    }
+}
+function AssertMirrorCapacity($pool,$plan) {
+    $capacity=MirrorCapacity $pool $plan
+    if(-not $capacity.supported){
+        throw ('Mirror capacity precheck failed: requested {0} bytes; supported minimum {1}, maximum {2}, increment {3}. A revised size requires a new human-authorized plan; no automatic resize.' -f
+            $capacity.requested,$capacity.minimum,$capacity.maximum,$capacity.divisor)
+    }
+}
 function ResolveDisk($plan,$ids,$v) {
     $disk=One @($v | Get-Disk) 'mirror backing disk'
     if(-not ([string]$disk.UniqueId).Trim() -or
@@ -154,6 +178,7 @@ function Snapshot($plan,$ids) {
         virtual_ids=@($pool | Get-VirtualDisk | ForEach-Object {[string]$_.UniqueId})
     }
     $r=@{pool=$p; other_pools=@(PoolTopology $ids.pool_id); mirror=$null; disk=$null; partitions=@(); volume=$null}
+    if(-not $ids.mirror_id){$r.mirror_capacity=MirrorCapacity $pool $plan}
     if($ids.mirror_id){
         $v=ResolveMirror $plan $ids $pool
         $disk=ResolveDisk $plan $ids $v
@@ -231,6 +256,7 @@ if($stage -eq 'POOL_CREATED'){
     $pool=ResolvePool $plan $ids
     if($stage -eq 'MIRROR_CREATED'){
         if(@($pool | Get-VirtualDisk).Count -ne 0){throw 'New pool has an unexpected virtual disk'}
+        AssertMirrorCapacity $pool $plan
         $new=One @($pool | New-VirtualDisk -FriendlyName $plan.mirror_name -ResiliencySettingName Mirror -NumberOfDataCopies 2 -NumberOfColumns 2 -ProvisioningType Fixed -WriteCacheSize 0 -Size ([uint64]$plan.size)) 'new mirror result'
         $result.mirror_id=[string]$new.UniqueId
     } else {
@@ -337,8 +363,14 @@ $candidates=@(Get-StoragePool | Where-Object {
         [string]$_.FriendlyName -ceq [string]$plan.pool_name)
 } | ForEach-Object {
     $pool=$_
+    $capacity=$null
+    if(@($pool | Get-VirtualDisk).Count -eq 0){
+        try {$capacity=MirrorCapacity $pool $plan}
+        catch {$capacity=@{query_error=[string]$_; supported=$false}}
+    }
     [pscustomobject]@{
         id=[string]$pool.UniqueId; name=[string]$pool.FriendlyName; health=[string]$pool.HealthStatus
+        mirror_capacity=$capacity
         member_ids=@($pool | Get-PhysicalDisk | ForEach-Object {[string]$_.UniqueId})
         mirrors=@($pool | Get-VirtualDisk | ForEach-Object {
             $v=$_

@@ -91,6 +91,36 @@ class DeploymentWindowsTests(unittest.TestCase):
             )
             self.assertEqual(errors, [])
 
+    def test_provider_size_bounds_block_dispatch_without_resizing(self):
+        mocks = r"""
+$script:wrote=$false
+function Members {param($plan) @(1,2,3,4)}
+function AssertOtherPools {param($plan,$excluded)}
+function ResolvePool {param($plan,$ids) [pscustomobject]@{UniqueId='owned-pool'}}
+function Get-VirtualDisk {param([Parameter(ValueFromPipeline=$true)]$InputObject) process {}}
+function Get-VirtualDiskSupportedSize {
+    param([Parameter(ValueFromPipeline=$true)]$InputObject,$ResiliencySettingName)
+    process { [pscustomobject]@{VirtualDiskSizeMin=2147483648;VirtualDiskSizeMax=51539607552;VirtualDiskSizeDivisor=__DIVISOR__} }
+}
+function New-VirtualDisk {
+    param([Parameter(ValueFromPipeline=$true)]$InputObject,$FriendlyName,$ResiliencySettingName,
+          $NumberOfDataCopies,$NumberOfColumns,$ProvisioningType,$WriteCacheSize,$Size)
+    process {$script:wrote=$true; [pscustomobject]@{UniqueId='new-mirror'}}
+}
+"""
+        for size, divisor, expected in ((50, 2147483648, False), (48, 2147483648, True),
+                                        (47, 2147483648, False), (48, 0, False)):
+            with self.subTest(size=size, divisor=divisor):
+                script = COMMON + mocks.replace("__DIVISOR__", str(divisor))
+                script += "\n$plan=@{size=" + str(size * 1024**3) + ";mirror_name='reviewed'};$ids=@{pool_id='owned-pool'};$stage='MIRROR_CREATED';$failure=$null\n"
+                script += "try {$null=& {\n" + MUTATION + "\n}} catch {$failure=[string]$_}\n"
+                script += "ConvertTo-Json @{wrote=$script:wrote;size=$plan.size;failure=$failure} -Compress"
+                result = self.run_powershell(script)
+                self.assertEqual(result["wrote"], expected)
+                self.assertEqual(result["size"], size * 1024**3)
+                if not expected:
+                    self.assertIn("capacity", result["failure"].lower())
+
     def test_permanent_attach_is_explicit_and_probe_size_is_unchanged(self):
         # Existing native runner construction is mocked, including every OS API.
         fixture = production_windows.NativeProductionAdapterTests()

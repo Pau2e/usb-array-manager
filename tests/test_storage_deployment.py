@@ -372,3 +372,35 @@ class StorageDeploymentTests(unittest.TestCase):
         with self.assertRaises(DeploymentError):
             self.service.deploy(c)
         self.assertEqual(self.runner.mutations, [])
+
+    def test_provider_capacity_blocks_mirror_before_durable_mutation_intent(self):
+        c = self.confirmation()
+        self.runner.change = lambda observed: dict(observed, mirror_capacity={
+            "supported": False, "requested": c.review.payload["size"],
+            "maximum": 48 * 1024**3, "divisor": 2 * 1024**3,
+        })
+        with self.assertRaisesRegex(DeploymentError, "supported size bounds"):
+            self.service.deploy(c)
+        record = self.service.store.load()["deployment"]
+        self.assertEqual(record["stage"], "POOL_CREATED")
+        self.assertIsNone(record["pending_stage"])
+        self.assertNotIn("MIRROR_CREATED", self.runner.mutations)
+        self.assertEqual(record["authorized"]["size"], c.review.payload["size"])
+
+    def test_recovery_inspection_reports_capacity_without_replaying_or_clearing_intent(self):
+        self.runner.fault = "MIRROR_CREATED"
+        with self.assertRaises(RuntimeError):
+            self.service.deploy(self.confirmation())
+        d = self.service.store.load()["deployment"]
+        state = self.service.store.path.read_bytes()
+        calls = list(self.runner.mutations)
+        self.runner.recovery_snapshot = lambda plan, data: dict(pool_candidates=[dict(
+            id=d["identities"]["pool_id"], mirror_capacity=dict(
+                supported=False, maximum=48 * 1024**3, divisor=2 * 1024**3,
+            ),
+        )], automatic_replay_allowed=False)
+        result = self.service.inspect()
+        self.assertTrue(any("48.00 GiB" in reason for reason in result["blockers"]))
+        self.assertEqual(result["recorded"]["pending_stage"], "MIRROR_CREATED")
+        self.assertEqual(self.service.store.path.read_bytes(), state)
+        self.assertEqual(self.runner.mutations, calls)
