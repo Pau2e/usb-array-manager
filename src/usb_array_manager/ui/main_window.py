@@ -402,9 +402,6 @@ class MainWindow(QMainWindow):
         self._backend_tab.array_recovery.inspect_requested.connect(lambda: self._start_array_recovery('inspect'))
         self._backend_tab.array_recovery.review_requested.connect(lambda: self._start_array_recovery('review'))
         self._backend_tab.array_recovery.disconnect_requested.connect(lambda: self._start_array_recovery('disconnect'))
-        self._backend_tab.workflow_tabs.currentChanged.connect(
-            lambda _: self._start_array_recovery('inspect')
-            if self._backend_tab.workflow_tabs.currentWidget() is self._backend_tab.array_recovery else None)
         self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
         self._backend_tab.storage_deployment.attachment_resume_requested.connect(self._review_deployment_attachment_resume)
         self._backend_tab.storage_deployment.log_recovery_requested.connect(self._review_deployment_log_recovery)

@@ -53,7 +53,7 @@ class RecoveryPage(QWidget):
 
     def set_result(self, result):
         self.ready = result.get('status') == 'READY TO REATTACH' and not result.get('blockers')
-        lines = [result.get('status', 'RECOVERY REQUIRED')]
+        lines = ['Last inspection: ' + result.get('status', 'RECOVERY REQUIRED')]
         if 'disconnect' in result:
             lines.insert(0, 'DISCONNECT PREPARATION ONLY — keep all USB members connected. No detach performed.')
         for slot, row in result.get('slots', {}).items():
