@@ -103,8 +103,9 @@ from usb_array_manager.ui.vhdx_together_worker import VhdxTogetherThread
 from usb_array_manager.ui.inventory_refresh import InventorySnapshot, inventory_key, safety_key, observe_production_files, describe_safety_change
 from usb_array_manager.ui.operation_feedback import OperationFeedback
 from usb_array_manager.services.storage_deployment import StorageDeploymentService
-from usb_array_manager.ui.storage_deployment import DeploymentDialog, AttachmentDialog, LogRecoveryDialog
+from usb_array_manager.ui.storage_deployment import DeploymentDialog, AttachmentDialog, AttachmentResumeDialog, LogRecoveryDialog
 from usb_array_manager.services.deployment_attachments import AttachmentReview
+from usb_array_manager.services.deployment_attachment_resume import AttachmentResumeReview
 from usb_array_manager.services.deployment_log_recovery import LogRecoveryReview
 
 
@@ -396,6 +397,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.storage_deployment.continue_requested.connect(self._review_deployment_continuation)
         self._backend_tab.storage_deployment.revision_requested.connect(self._review_deployment_revision)
         self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
+        self._backend_tab.storage_deployment.attachment_resume_requested.connect(self._review_deployment_attachment_resume)
         self._backend_tab.storage_deployment.log_recovery_requested.connect(self._review_deployment_log_recovery)
         self._backend_tab.open_deployment_requested.connect(self._open_storage_deployment)
         self._backend_tab.performance_requested.connect(
@@ -1355,6 +1357,10 @@ class MainWindow(QMainWindow):
         self._open_storage_deployment()
         self._start_deployment_worker("log_recovery_review", self._deployment_service.review_log_recovery)
 
+    def _review_deployment_attachment_resume(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("attachment_resume_review", self._deployment_service.review_attachment_resume)
+
     def _start_deployment_worker(self, action, function):
         if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
             return
@@ -1385,7 +1391,7 @@ class MainWindow(QMainWindow):
 
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
-        if action in {"review", "continue_review", "revision_review", "reattach_review", "log_recovery_review"}:
+        if action in {"review", "continue_review", "revision_review", "reattach_review", "attachment_resume_review", "log_recovery_review"}:
             self._pending_deployment_review = result
             page.summary.setText(
                 "PRECHECK READY — existing pool verified; remaining stages awaiting confirmation"
@@ -1396,6 +1402,8 @@ class MainWindow(QMainWindow):
                 page.summary.setText("REVISED 48 GiB PRECHECK READY — awaiting new human confirmation")
             if action == "reattach_review":
                 page.summary.setText("ATTACHMENT-ONLY PRECHECK READY — awaiting separate human confirmation")
+            if action == "attachment_resume_review":
+                page.summary.setText("PARTIAL REATTACHMENT PRECHECK READY — verified prefix preserved; awaiting separate human confirmation")
             if action == "log_recovery_review":
                 page.summary.setText("VHDX LOG RECOVERY PRECHECK READY — backups and disposable-copy tests prepared; awaiting separate human confirmation")
             self._operation_feedback.notify = False
@@ -1403,7 +1411,7 @@ class MainWindow(QMainWindow):
             return
         if action in {"deploy", "continue", "revise"}:
             result = dict(status=result["status"], recorded=result, live=result["observed"], blockers=[])
-        attached = action == "reattach"
+        attached = action in {"reattach", "attachment_resume"}
         logs_recovered = action == "log_recovery" and result.get("status") == "LOGS RECOVERED"
         if action == "log_recovery":
             recovery = result
@@ -1464,9 +1472,11 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
 
     def _confirm_storage_deployment(self, review):
+        resuming_attachments = isinstance(review, AttachmentResumeReview)
         reattaching = isinstance(review, AttachmentReview)
         recovering_logs = isinstance(review, LogRecoveryReview)
-        dialog = (LogRecoveryDialog(review, self) if recovering_logs else
+        dialog = (AttachmentResumeDialog(review, self) if resuming_attachments else
+                  LogRecoveryDialog(review, self) if recovering_logs else
                   AttachmentDialog(review, self) if reattaching else DeploymentDialog(review, self))
         try:
             confirmation = dialog.confirmation() if dialog.exec() == QDialog.DialogCode.Accepted else None
@@ -1477,11 +1487,12 @@ class MainWindow(QMainWindow):
         if confirmation is not None and not self._closing:
             continuing = bool(review.payload.get("continuation"))
             revised = bool(review.payload.get("revision"))
-            execute = (self._deployment_service.recover_logs if recovering_logs else
+            execute = (self._deployment_service.resume_attachments if resuming_attachments else
+                       self._deployment_service.recover_logs if recovering_logs else
                        self._deployment_service.reattach_members if reattaching else self._deployment_service.revise_deployment if revised else
                        self._deployment_service.continue_deployment if continuing else self._deployment_service.deploy)
             self._start_deployment_worker(
-                "log_recovery" if recovering_logs else "reattach" if reattaching else "revise" if revised else "continue" if continuing else "deploy",
+                "attachment_resume" if resuming_attachments else "log_recovery" if recovering_logs else "reattach" if reattaching else "revise" if revised else "continue" if continuing else "deploy",
                 lambda log: execute(confirmation, log)
             )
         else:

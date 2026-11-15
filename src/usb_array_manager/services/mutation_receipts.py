@@ -218,6 +218,9 @@ def resolved_revisions(operations, *, log_marker=None):
         if valid:
             for entry in [source] + source["ancestors"]:
                 resolved[entry["operation_id"]] = identifier
+            prefix = (source.get("attachment") or {}).get("prefix")
+            if prefix:
+                resolved[prefix["operation_id"]] = identifier
     return resolved
 
 
@@ -303,7 +306,7 @@ def controlled_mutation(function):
         slot = getattr(getattr(authorization, "target", None), "slot", None)
         deployment_path = preparation.store.path.parent / "storage_deployment.json"
         if deployment_path.exists() and function.__qualname__ not in {
-            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members", "StorageDeploymentService.recover_logs",
+            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members", "StorageDeploymentService.resume_attachments", "StorageDeploymentService.recover_logs",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."

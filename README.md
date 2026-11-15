@@ -67,6 +67,15 @@ original four VHDXs separately, then review the revised 48 GiB plan.
 This limited recovery requires the original boot and no attached virtual disks
 anywhere on the host. It never detaches another image automatically.
 
+If the original attachment stopped with a fully verified prefix because the
+pool appeared before all four sources were attached, use **Review continuing
+verified partial reattachment…**. A distinct typed confirmation preserves the
+already proven attachments and authorizes only the remaining files. Staging can
+show strictly recognized missing-provider records; full verification still needs
+four real healthy members. Unknown or ambiguous attachment state remains blocked.
+Continuation requires the unchanged old receipt, current native identity and
+original boot. A failed continuation requires later human reconciliation.
+
 ## Version 0.8.3 — Controlled write foundation
 
 Host preparation and production VHDX workflows retain their typed human

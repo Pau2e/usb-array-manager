@@ -54,25 +54,34 @@ class AttachmentConfirmation:
 def validate_attachment_proof(d, proof):
     if set(proof) != {"1", "2", "3", "4"}:
         raise ProductionError("Four unique reattached members are required.")
+    validate_attached_subset(d, proof)
+
+
+def validate_attached_subset(d, proof):
+    if not proof or not set(proof) <= {"1", "2", "3", "4"}:
+        raise ProductionError("An exact nonempty attached-member subset is required.")
     for slot, current in proof.items():
         old = d["member_proof"][slot]
         if ({k: v for k, v in current.items() if k not in TRANSIENT_PROOF_FIELDS}
                 != {k: v for k, v in old.items() if k not in TRANSIENT_PROOF_FIELDS}):
             raise ProductionError("Persistent member identity changed during attachment recovery.")
     for field in ("physical_unique_id", "physical_object_id", "physical_device_id", "device_path"):
-        if len({token(p.get(field)) for p in proof.values()}) != 4 or not all(p.get(field) for p in proof.values()):
+        if len({token(p.get(field)) for p in proof.values()}) != len(proof) or not all(p.get(field) for p in proof.values()):
             raise ProductionError("Attachment addresses or identities are duplicate or unproven.")
 
 
 def validate_attachment_receipt(d, operations, source):
     """Return a binding only for a fully verified, unchanged recovery receipt."""
     from usb_array_manager.services.storage_deployment import verify_observation
-    candidates = [r for r in operations.values() if r["operation_type"] == OPERATION and r["status"] == "SUCCEEDED"]
+    from usb_array_manager.services.deployment_attachment_resume import RESUME_OPERATION, validate_resume_receipt
+    candidates = [r for r in operations.values() if r["operation_type"] in {OPERATION, RESUME_OPERATION} and r["status"] == "SUCCEEDED"]
     if not candidates:
         return None
     if len(candidates) != 1:
         raise ProductionError("Ambiguous attachment recovery history.")
     record = candidates[0]
+    if record["operation_type"] == RESUME_OPERATION:
+        return validate_resume_receipt(d, operations, source, record)
     try:
         result = record["postcondition"]
         plan = result["authorized"]
@@ -132,14 +141,23 @@ class AttachmentRecovery:
         if proof:
             runner.prove_images({slot: members[slot] for slot in proof}, proof)
         environment = runner.environment()
-        expected = {token(m["virtual_identity"]["physical_unique_id"]) for m in members.values()}
+        self.staging_observation = None
         others = []
         for pool in environment["pools"]:
             if token(pool["id"]) == token(plan["source"]["pool_id"]):
-                if not proof or set(map(token, pool["member_ids"])) != expected or pool["virtual_ids"]:
+                if not proof or pool["virtual_ids"]:
                     raise ProductionError("Unexpected pool presence, membership or virtual disk during reattachment.")
+                from usb_array_manager.services.deployment_attachment_staging import verify_staging_pool
+                observed = runner.staging_pool(plan["source"]["pool_id"])
+                verify_staging_pool(plan, data["deployment"], proof, observed)
+                if sorted(map(token, pool["member_ids"])) != sorted(token(row["id"]) for row in observed["members"]):
+                    raise ProductionError("Staging pool observations changed during read-only revalidation.")
+                self.staging_observation = observed
+                self._known_pool_seen = True
             else:
                 others.append(pool)
+        if self.staging_observation is None and getattr(self, "_known_pool_seen", False):
+            raise ProductionError("The known pool disappeared during attachment; preserve the partial outcome for review.")
         if dict(subsystem_id=environment["subsystem_id"], pools=others) != plan["environment"]:
             raise ProductionError("Storage topology changed after attachment confirmation.")
         s._check_environment(dict(subsystem_id=environment["subsystem_id"], pools=others), members)
@@ -186,32 +204,38 @@ class AttachmentRecovery:
                 expected.update(fingerprints=s._fingerprints(), reviewed_at=plan["backend_plan"]["reviewed_at"])
                 if plan["backend_plan"] != expected or plan["environment"] != dict(subsystem_id=expected["subsystem_id"], pools=expected["other_pools"]):
                     raise ProductionError("Attachment targets/configuration changed after review.")
-                for slot, member in sorted(plan["backend_plan"]["members"].items()):
-                    log(f"Slot {slot}/4: revalidating identity, cleanup, state and attachment ownership…")
-                    self._check(plan, runner, proof)
-                    mutation_step("REATTACH_SLOT_" + slot, dict(authorized=plan, slot=slot, prior_attached=proof))
-                    self._check(plan, runner, proof)
-                    log(f"Slot {slot}/4: attaching the exact original VHDX; no format or pool creation.")
-                    runner.attach(member, permanent=True)
-                    proof[slot] = runner.capture_attachment(member, d["member_proof"][slot])
-                    mutation_result(dict(slot=slot, attached=True), proof[slot])
-                d = self._check(plan, runner, proof)
-                validate_attachment_proof(d, proof)
-                from usb_array_manager.services.storage_deployment import verify_observation
-                deadline = time.monotonic() + 10
-                while True:
-                    try:
-                        observed = runner.snapshot(plan["backend_plan"], dict(d, member_proof=proof))
-                        verify_observation(plan["backend_plan"], d, observed, "POOL_CREATED")
-                        break
-                    except ProductionError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        log("Waiting for read-only rediscovery of the original pool…")
-                        time.sleep(0.5)
-                self._check(plan, runner, proof)
+                observed = self._attach_remaining(plan, runner, d, proof, log)
                 return dict(operation_metadata(), kind=KIND, source=plan["source"], authorized=plan,
                             boot_time=plan["boot_time"], member_proof=proof, observed=observed,
                             status="ATTACHMENTS VERIFIED")
             finally:
                 runner.close()
+
+    def _attach_remaining(self, plan, runner, d, proof, log):
+        for slot, member in sorted(plan["backend_plan"]["members"].items()):
+            if slot in proof:
+                continue
+            log(f"Slot {slot}/4: revalidating identity, cleanup, state and attachment ownership…")
+            self._check(plan, runner, proof)
+            mutation_step("REATTACH_SLOT_" + slot, dict(authorized=plan, slot=slot, prior_attached=proof))
+            self._check(plan, runner, proof)
+            log(f"Slot {slot}/4: attaching the exact original VHDX; no format or pool creation.")
+            runner.attach(member, permanent=True)
+            proof[slot] = runner.capture_attachment(member, d["member_proof"][slot])
+            mutation_result(dict(slot=slot, attached=True), proof[slot])
+        d = self._check(plan, runner, proof)
+        validate_attachment_proof(d, proof)
+        from usb_array_manager.services.storage_deployment import verify_observation
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                observed = runner.snapshot(plan["backend_plan"], dict(d, member_proof=proof))
+                verify_observation(plan["backend_plan"], d, observed, "POOL_CREATED")
+                break
+            except ProductionError:
+                if time.monotonic() >= deadline:
+                    raise
+                log("Waiting for read-only rediscovery of the original pool…")
+                time.sleep(0.5)
+        self._check(plan, runner, proof)
+        return observed

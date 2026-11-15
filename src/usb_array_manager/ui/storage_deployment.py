@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 
 from usb_array_manager.services.storage_deployment import DeploymentConfirmation
 from usb_array_manager.services.deployment_attachments import AttachmentConfirmation
+from usb_array_manager.services.deployment_attachment_resume import AttachmentResumeConfirmation
 from usb_array_manager.services.deployment_log_recovery import LogRecoveryConfirmation
 
 
@@ -97,6 +98,52 @@ class AttachmentDialog(QDialog):
         return AttachmentConfirmation(self.review, self.phrase.text())
 
 
+class AttachmentResumeDialog(QDialog):
+    def __init__(self, review, parent=None):
+        super().__init__(parent)
+        self.review = review
+        self.setWindowTitle("Authorize continuing verified partial reattachment only")
+        self.resize(800, 700)
+        layout = QVBoxLayout(self)
+        scope = QLabel(
+            "Preserve the already verified attached prefix and attach only the remaining original files. "
+            "No pool or mirror creation, partitioning, formatting, detachment or deletion is authorized."
+        )
+        scope.setWordWrap(True)
+        layout.addWidget(scope)
+        description = QPlainTextEdit(review.describe())
+        description.setReadOnly(True)
+        layout.addWidget(description, 1)
+        self.acknowledge = QCheckBox(
+            "I authorize only the remaining original-file attachments; preserve the verified attached prefix."
+        )
+        self.acknowledge.setChecked(False)
+        layout.addWidget(self.acknowledge)
+        layout.addWidget(QLabel("Type exactly " + review.phrase))
+        self.phrase = QLineEdit()
+        layout.addWidget(self.phrase)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.execute = buttons.addButton("Continue remaining attachments only", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.execute.setAutoDefault(False)
+        self.execute.setEnabled(False)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        self.phrase.textChanged.connect(self._validate)
+        self.acknowledge.toggled.connect(self._validate)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _validate(self):
+        self.execute.setEnabled(self.acknowledge.isChecked() and self.phrase.text() == self.review.phrase)
+
+    def confirmation(self):
+        if not self.acknowledge.isChecked():
+            raise ValueError("Explicit partial reattachment continuation acknowledgement is required.")
+        if self.phrase.text() != self.review.phrase:
+            raise ValueError("Exact partial reattachment continuation confirmation is required.")
+        return AttachmentResumeConfirmation(self.review, self.phrase.text())
+
+
 class LogRecoveryDialog(QDialog):
     def __init__(self, review, parent=None):
         super().__init__(parent)
@@ -144,6 +191,7 @@ class DeploymentPage(QWidget):
     continue_requested = Signal()
     revision_requested = Signal()
     reattach_requested = Signal()
+    attachment_resume_requested = Signal()
     log_recovery_requested = Signal()
 
     def __init__(self, parent=None):
@@ -169,6 +217,11 @@ class DeploymentPage(QWidget):
         self.continue_button = QPushButton("Review continuation from verified existing pool…")
         self.revision_button = QPushButton("Review revised 48 GiB mirror plan…")
         self.reattach_button = QPushButton("Review reattaching the four original VHDXs…")
+        self.attachment_resume_button = QPushButton("Review continuing verified partial reattachment…")
+        self.attachment_resume_button.setToolTip(
+            "Manually review one proven partial attachment attempt. Preserve verified attachments and attach "
+            "only the remaining original files; the 48 GiB mirror requires a separate review."
+        )
         self.log_recovery_button = QPushButton("Review original VHDX log recovery…")
         self.log_recovery_button.setToolTip(
             "Checks original files without writing them, prepares immutable backups and tests disposable copies "
@@ -179,12 +232,14 @@ class DeploymentPage(QWidget):
         self.continue_button.clicked.connect(self.continue_requested.emit)
         self.revision_button.clicked.connect(self.revision_requested.emit)
         self.reattach_button.clicked.connect(self.reattach_requested.emit)
+        self.attachment_resume_button.clicked.connect(self.attachment_resume_requested.emit)
         self.log_recovery_button.clicked.connect(self.log_recovery_requested.emit)
         layout.addWidget(self.review_button)
         layout.addWidget(self.inspect_button)
         layout.addWidget(self.continue_button)
         layout.addWidget(self.revision_button)
         layout.addWidget(self.reattach_button)
+        layout.addWidget(self.attachment_resume_button)
         layout.addWidget(self.log_recovery_button)
         self.progress = QLabel("No deployment operation started.")
         self.progress.setWordWrap(True)
@@ -197,6 +252,7 @@ class DeploymentPage(QWidget):
         self.continue_button.setEnabled(False)
         self.revision_button.setEnabled(False)
         self.reattach_button.setEnabled(False)
+        self.attachment_resume_button.setEnabled(False)
         self.log_recovery_button.setEnabled(False)
 
     def set_busy(self, busy):
@@ -209,6 +265,7 @@ class DeploymentPage(QWidget):
         self.revision_button.setEnabled(not busy and self.revisionable and not blocker)
         self.revision_button.setToolTip(blocker)
         self.reattach_button.setEnabled(not busy and self.revisionable and self.pool_missing and not self.continuation_blocker)
+        self.attachment_resume_button.setEnabled(not busy and self.recorded and self.revisionable and not self.continuation_blocker)
         self.log_recovery_button.setEnabled(not busy and self.recorded and self.revisionable and self.pool_missing and not self.continuation_blocker)
 
     def set_result(self, result):

@@ -262,6 +262,10 @@ class StorageDeploymentService:
         sources = ([allowed] + allowed.get("ancestors", [])) if allowed else []
         if allowed and allowed.get("attachment"):
             sources = sources + [allowed["attachment"]]
+            if allowed["attachment"].get("prefix"):
+                sources = sources + [allowed["attachment"]["prefix"]]
+        if allowed and allowed.get("attachment_prefix"):
+            sources = sources + [allowed["attachment_prefix"]]
         if allowed and allowed.get("log_recovery"):
             sources = sources + [allowed["log_recovery"]]
             from usb_array_manager.services.deployment_log_recovery import LogRecoveryStore
@@ -499,6 +503,17 @@ class StorageDeploymentService:
     def reattach_members(self, confirmation, log=lambda _: None):
         from usb_array_manager.services.deployment_attachments import AttachmentRecovery
         return AttachmentRecovery(self).execute(confirmation, logged_callback("Deployment attachment recovery", log))
+
+    @logged_operation
+    def review_attachment_resume(self, log=lambda _: None):
+        from usb_array_manager.services.deployment_attachment_resume import AttachmentResume
+        return AttachmentResume(self).review(logged_callback("Partial attachment review", log))
+
+    @logged_operation
+    @controlled_mutation
+    def resume_attachments(self, confirmation, log=lambda _: None):
+        from usb_array_manager.services.deployment_attachment_resume import AttachmentResume
+        return AttachmentResume(self).execute(confirmation, logged_callback("Partial attachment continuation", log))
 
     @staticmethod
     def _current_proof(d, source):

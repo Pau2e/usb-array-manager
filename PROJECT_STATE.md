@@ -4,6 +4,44 @@
 
 **v0.8.4 — controlled Storage Spaces mirror deployment**
 
+### Current live checkpoint — 2026-11-16
+
+The user-confirmed source log recovery succeeded for all four files in operation
+16ef3eac89714d7383990e5a83e77911. Source reattachment operation
+2828a0138de84ac5b32b3bd76819205a then stopped after REATTACH_SLOT_1 VERIFIED,
+before any Slot 2 intent. Windows rediscovered the original pool with Slot 1's
+real Storage UniqueId and three Warning/Lost Communication provider tombstones.
+The old guard incorrectly required four real member IDs at that intermediate
+stage. No mirror, partition or format was created by this attempt.
+
+The fix adds strict staged observations: live rows require current real native
+identity; missing rows are accepted only as exact historical full ObjectId/PD-GUID
+aliases with expected type/size, empty DeviceId and Lost Communication. Those
+aliases never enter member identity proof. Final success still requires all four
+real members and a healthy writable pool. Read-only inspection on the real PC
+validated the current Slot 1 native proof, exact old receipt and staged pool.
+Windows boot is still 2026-11-14T04:57:49.5000000Z.
+
+A separate typed partial-attachment continuation preserves Slot 1 and attaches
+only Slots 2–4. Its authorization and terminal receipt bind the unchanged old
+partial receipt. Failed/ambiguous intents and failed resume attempts cannot be
+retried automatically. The old partial receipt resolves only after successful
+final 48 GiB deployment, with all receipt digests revalidated. Removing either
+attachment receipt revokes later completion. No storage mutation was dispatched
+by the agent during this correction; Slot 1 remains attached pending human review.
+Next live action: reopen updated Administrator GUI, Inspect deployment state,
+then Review continuing verified partial reattachment. After ATTACHMENTS VERIFIED,
+review the revised 48 GiB plan separately. Do not rerun source log recovery.
+
+Validation passed all 1094 unique full-suite cases in three groups
+(428/335/331). The 335-case group was rerun after correcting its expected row
+order to match the adapter's canonical sort. All 32 focused attachment/resume
+cases and 21 staged-observation/UI cases passed. Static critical checks,
+compilation and whitespace checks passed. No additional storage write occurred
+on the real PC during these checks.
+
+### Previous log-recovery development checkpoints
+
 Current live blocker after the power event: the updated Administrator GUI passed
 host prerequisites but OpenVirtualDisk(GetInfoOnly=True, ReadOnly=True) returned
 Windows error 5 during reattachment review, before any attach or confirmation.

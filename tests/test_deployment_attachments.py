@@ -47,6 +47,19 @@ class AttachmentRecoveryTests(unittest.TestCase):
                 raise ProductionError("Snapshot used stale attachment proof")
             return snapshot(plan, data)
         self.runner.snapshot = snapshot_current
+        def staging_pool(pool_id):
+            pool = next((p for p in self.runner.environment()["pools"] if p["id"] == pool_id), None)
+            if pool is None:
+                return None
+            rows = []
+            for slot, current in self.current.items():
+                rows.append(dict(id=current["physical_unique_id"], object_id=current["physical_object_id"],
+                                 device_id=current["physical_device_id"], bus="File Backed Virtual", health="Healthy",
+                                 operational=["OK"], size=self.members[slot]["logical_bytes"]))
+            return dict(id=pool_id, name=pool["name"], health="Healthy", operational=["OK"], read_only=False,
+                        primordial=False, subsystem_ids=[self.source["authorized"]["subsystem_id"]],
+                        members=rows, virtual_ids=pool["virtual_ids"])
+        self.runner.staging_pool = staging_pool
 
     def confirmation(self):
         review = self.service.review_reattachment()
@@ -92,6 +105,30 @@ class AttachmentRecoveryTests(unittest.TestCase):
         with self.assertRaises(ProductionError):
             self.service.reattach_members(replace(c, phrase="REVISE STORAGE MIRROR"))
         self.assertEqual(self.runner.mutations, calls)
+
+    def test_known_pool_can_reappear_after_first_verified_attachment(self):
+        def environment():
+            members = [m["virtual_identity"]["physical_unique_id"] for m in self.members.values()
+                       if m["path"] in self.runner.native.attached]
+            return dict(subsystem_id=self.source["authorized"]["subsystem_id"], pools=[
+                dict(id=self.source["identities"]["pool_id"], name=self.source["authorized"]["pool_name"],
+                     member_ids=members, virtual_ids=[])] if members else [])
+        self.runner.environment = environment
+        result = self.service.reattach_members(self.confirmation())
+        self.assertEqual(result["status"], "ATTACHMENTS VERIFIED")
+        self.assertEqual(len(self.runner.native.attached), 4)
+
+    def test_pool_disappearing_after_discovery_stops_before_next_member(self):
+        def environment():
+            members = [m["virtual_identity"]["physical_unique_id"] for m in self.members.values()
+                       if m["path"] in self.runner.native.attached]
+            return dict(subsystem_id=self.source["authorized"]["subsystem_id"], pools=[
+                dict(id=self.source["identities"]["pool_id"], name=self.source["authorized"]["pool_name"],
+                     member_ids=members, virtual_ids=[])] if len(members) == 1 else [])
+        self.runner.environment = environment
+        with self.assertRaisesRegex(ProductionError, "pool disappeared"):
+            self.service.reattach_members(self.confirmation())
+        self.assertEqual(len(self.runner.native.attached), 2)
 
     def test_unowned_existing_attachment_blocks_review(self):
         self.runner.native.attached.add(self.members["1"]["path"])

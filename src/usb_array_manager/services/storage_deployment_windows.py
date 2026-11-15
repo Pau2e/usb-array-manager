@@ -328,6 +328,33 @@ class WindowsDeploymentRunner(WindowsProductionRunner):
     def environment(self):
         return self._query(COMMON + "\nEnvironment | ConvertTo-Json -Depth 12 -Compress")
 
+    def staging_pool(self, pool_id):
+        """Observe only the exact known pool during explicit member attachment."""
+        if not isinstance(pool_id, str) or not pool_id.strip():
+            raise ProductionError("An exact recorded pool identity is required for staging observations.")
+        return self._query(COMMON + "\n$wantedPoolId=" + ps_quote(pool_id) + r"""
+$pools=@(Get-StoragePool | Where-Object {(Key $_.UniqueId) -eq (Key $wantedPoolId)})
+if($pools.Count -eq 0){'null'; return}
+$pool=One $pools 'exact known staging pool'
+[pscustomobject]@{
+    id=[string]$pool.UniqueId; name=[string]$pool.FriendlyName
+    health=[string]$pool.HealthStatus
+    operational=@($pool.OperationalStatus | ForEach-Object {[string]$_})
+    read_only=$pool.IsReadOnly; primordial=$pool.IsPrimordial
+    subsystem_ids=@($pool | Get-StorageSubSystem | ForEach-Object {[string]$_.UniqueId})
+    members=@($pool | Get-PhysicalDisk | Sort-Object ObjectId | ForEach-Object {
+        [pscustomobject]@{
+            id=[string]$_.UniqueId; object_id=[string]$_.ObjectId
+            device_id=[string]$_.DeviceId; bus=[string]$_.BusType
+            health=[string]$_.HealthStatus
+            operational=@($_.OperationalStatus | ForEach-Object {[string]$_})
+            size=[uint64]$_.Size
+        }
+    })
+    virtual_ids=@($pool | Get-VirtualDisk | ForEach-Object {[string]$_.UniqueId})
+} | ConvertTo-Json -Depth 12 -Compress
+""")
+
     def boot_time(self):
         return self._query(
             "$ErrorActionPreference='Stop'\n"
