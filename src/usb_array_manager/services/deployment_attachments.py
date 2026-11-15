@@ -127,6 +127,8 @@ class AttachmentRecovery:
             attached = runner.is_attached(member["path"])
             if attached is not (slot in proof):
                 raise ProductionError(f"Slot {slot}: attachment state changed (attached={attached}); no adoption of an unowned attachment.")
+            if slot not in proof and plan["source"].get("log_recovery"):
+                runner.verify_recovered(member, plan["source"]["log_recovery"]["members"][slot])
         if proof:
             runner.prove_images({slot: members[slot] for slot in proof}, proof)
         environment = runner.environment()

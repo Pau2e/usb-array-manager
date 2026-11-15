@@ -262,6 +262,12 @@ class StorageDeploymentService:
         sources = ([allowed] + allowed.get("ancestors", [])) if allowed else []
         if allowed and allowed.get("attachment"):
             sources = sources + [allowed["attachment"]]
+        if allowed and allowed.get("log_recovery"):
+            sources = sources + [allowed["log_recovery"]]
+            from usb_array_manager.services.deployment_log_recovery import LogRecoveryStore
+            marker = LogRecoveryStore(self.preparation.store.path.parent).load()["marker"]
+            if digest(marker) != allowed["log_recovery"]["marker_digest"]:
+                raise DeploymentError("Authorized source log recovery marker changed after review.")
         if any(not journal["operations"].get(source["operation_id"])
                or digest(journal["operations"][source["operation_id"]]) != source["receipt_digest"] for source in sources):
             raise DeploymentError("Authorized operation history changed after review.")
@@ -455,16 +461,33 @@ class StorageDeploymentService:
         operations = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").load()["operations"]
         if any(r["operation_type"] == "StorageDeploymentService.revise_deployment" and r["steps"] for r in operations.values()):
             raise DeploymentError("A revised deployment command already exists; reconcile its latest evidence first.")
-        return self.revision_with_attachments(data["deployment"], operations)
+        from usb_array_manager.services.deployment_log_recovery import LogRecoveryStore
+        marker = LogRecoveryStore(self.preparation.store.path.parent).load()["marker"]
+        return self.revision_with_attachments(data["deployment"], operations, log_marker=marker)
 
     @staticmethod
-    def revision_with_attachments(d, operations):
+    def revision_with_attachments(d, operations, *, log_marker=None):
         from usb_array_manager.services.deployment_attachments import validate_attachment_receipt
+        from usb_array_manager.services.deployment_log_recovery import validate_log_recovery_receipt
         source = StorageDeploymentService.revision_source(d, operations)
+        recovery = validate_log_recovery_receipt(d, operations, source, log_marker)
+        if recovery is not None:
+            source["log_recovery"] = recovery
         attachment = validate_attachment_receipt(d, operations, source)
         if attachment is not None:
             source["attachment"] = attachment
         return source
+
+    @logged_operation
+    def review_log_recovery(self, log=lambda _: None):
+        from usb_array_manager.services.deployment_log_recovery import LogRecovery
+        return LogRecovery(self).review(logged_callback("VHDX log recovery review", log))
+
+    @logged_operation
+    @controlled_mutation
+    def recover_logs(self, confirmation, log=lambda _: None):
+        from usb_array_manager.services.deployment_log_recovery import LogRecovery
+        return LogRecovery(self).execute(confirmation, logged_callback("VHDX source log recovery", log))
 
     @logged_operation
     def review_reattachment(self, log=lambda _: None):
@@ -683,7 +706,7 @@ class StorageDeploymentService:
             finally:
                 runner.close()
 
-    def _revalidate(self, plan, runner, *, creating=False, allowed=None):
+    def _revalidate_context(self, plan, runner, *, creating=False, allowed=None):
         self._pending(allowed)
         binding = plan.get("revision") or plan.get("continuation")
         if binding and runner.boot_time() != binding["boot_time"]:
@@ -697,6 +720,9 @@ class StorageDeploymentService:
         if digest(data) != plan["manifest_digest"]:
             raise DeploymentError("Production manifest changed after confirmation.")
         self.production._validate_members(data, review)
+
+    def _revalidate(self, plan, runner, *, creating=False, allowed=None):
+        self._revalidate_context(plan, runner, creating=creating, allowed=allowed)
         for member in plan["members"].values():
             runner.assert_owned(member)
 

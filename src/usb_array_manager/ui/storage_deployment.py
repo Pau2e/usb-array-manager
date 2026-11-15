@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 
 from usb_array_manager.services.storage_deployment import DeploymentConfirmation
 from usb_array_manager.services.deployment_attachments import AttachmentConfirmation
+from usb_array_manager.services.deployment_log_recovery import LogRecoveryConfirmation
 
 
 class DeploymentDialog(QDialog):
@@ -96,12 +97,54 @@ class AttachmentDialog(QDialog):
         return AttachmentConfirmation(self.review, self.phrase.text())
 
 
+class LogRecoveryDialog(QDialog):
+    def __init__(self, review, parent=None):
+        super().__init__(parent)
+        self.review = review
+        self.setWindowTitle("Authorize original VHDX log recovery only")
+        self.resize(800, 700)
+        layout = QVBoxLayout(self)
+        description = QPlainTextEdit(review.describe())
+        description.setReadOnly(True)
+        layout.addWidget(description, 1)
+        self.acknowledge = QCheckBox(
+            "I authorize Windows to write the original VHDX logs only;\n"
+            "no attachment, pool or mirror creation, partitioning or formatting."
+        )
+        self.acknowledge.setChecked(False)
+        layout.addWidget(self.acknowledge)
+        layout.addWidget(QLabel("Type exactly " + review.phrase))
+        self.phrase = QLineEdit()
+        layout.addWidget(self.phrase)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.execute = buttons.addButton("Recover original VHDX logs only", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.execute.setAutoDefault(False)
+        self.execute.setEnabled(False)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        self.phrase.textChanged.connect(self._validate)
+        self.acknowledge.toggled.connect(self._validate)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _validate(self):
+        self.execute.setEnabled(self.acknowledge.isChecked() and self.phrase.text() == self.review.phrase)
+
+    def confirmation(self):
+        if not self.acknowledge.isChecked():
+            raise ValueError("Explicit original VHDX log recovery acknowledgement is required.")
+        if self.phrase.text() != self.review.phrase:
+            raise ValueError("Exact original VHDX log recovery confirmation is required.")
+        return LogRecoveryConfirmation(self.review, self.phrase.text())
+
+
 class DeploymentPage(QWidget):
     review_requested = Signal()
     inspect_requested = Signal()
     continue_requested = Signal()
     revision_requested = Signal()
     reattach_requested = Signal()
+    log_recovery_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -126,16 +169,23 @@ class DeploymentPage(QWidget):
         self.continue_button = QPushButton("Review continuation from verified existing pool…")
         self.revision_button = QPushButton("Review revised 48 GiB mirror plan…")
         self.reattach_button = QPushButton("Review reattaching the four original VHDXs…")
+        self.log_recovery_button = QPushButton("Review original VHDX log recovery…")
+        self.log_recovery_button.setToolTip(
+            "Checks original files without writing them, prepares immutable backups and tests disposable copies "
+            "in application state on C:. Original VHDX writes require separate human confirmation."
+        )
         self.review_button.clicked.connect(self.review_requested.emit)
         self.inspect_button.clicked.connect(self.inspect_requested.emit)
         self.continue_button.clicked.connect(self.continue_requested.emit)
         self.revision_button.clicked.connect(self.revision_requested.emit)
         self.reattach_button.clicked.connect(self.reattach_requested.emit)
+        self.log_recovery_button.clicked.connect(self.log_recovery_requested.emit)
         layout.addWidget(self.review_button)
         layout.addWidget(self.inspect_button)
         layout.addWidget(self.continue_button)
         layout.addWidget(self.revision_button)
         layout.addWidget(self.reattach_button)
+        layout.addWidget(self.log_recovery_button)
         self.progress = QLabel("No deployment operation started.")
         self.progress.setWordWrap(True)
         layout.addWidget(self.progress)
@@ -147,6 +197,7 @@ class DeploymentPage(QWidget):
         self.continue_button.setEnabled(False)
         self.revision_button.setEnabled(False)
         self.reattach_button.setEnabled(False)
+        self.log_recovery_button.setEnabled(False)
 
     def set_busy(self, busy):
         self.review_button.setEnabled(not busy and not self.recorded)
@@ -158,6 +209,7 @@ class DeploymentPage(QWidget):
         self.revision_button.setEnabled(not busy and self.revisionable and not blocker)
         self.revision_button.setToolTip(blocker)
         self.reattach_button.setEnabled(not busy and self.revisionable and self.pool_missing and not self.continuation_blocker)
+        self.log_recovery_button.setEnabled(not busy and self.recorded and self.revisionable and self.pool_missing and not self.continuation_blocker)
 
     def set_result(self, result):
         recorded = result.get("recorded")
@@ -183,5 +235,7 @@ class DeploymentPage(QWidget):
         stage = recorded.get("stage", "PRECHECK") if recorded else "PRECHECK"
         pending = recorded.get("pending_stage") if recorded else None
         self.summary.setText(f"{result['status']} — last verified stage {stage}" + (f"; pending {pending}" if pending else ""))
+        if result["status"] == "LOGS RECOVERED":
+            self.summary.setText(self.summary.text() + " — deployment remains RECOVERY REQUIRED")
         self.details.setPlainText(json.dumps(result, indent=2, sort_keys=True))
         self.set_busy(False)

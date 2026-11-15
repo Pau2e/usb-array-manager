@@ -54,6 +54,19 @@ This command reads only the file identifier and redundant headers; it proves
 neither ownership, active log contents nor full integrity. A dirty image requires
 separate backup/recovery review before the existing attachment flow can proceed.
 
+The missing-pool workflow now offers **Review original VHDX log recovery…**.
+It first preserves exact-byte reference backups on C: and tests native recovery
+on separate disposable copies of all four sources. These source files stay
+read-only throughout review. The confirmation lists source file keys/hashes,
+backup paths and native copy identities. An acknowledgement and distinct
+`REPLAY VHDX LOGS ...` phrase authorize only Windows log replay on the four
+originals. Every source is revalidated and journaled before its writable
+information-only open; nothing is attached or formatted. Partial failure keeps
+all evidence and blocks retry. After **LOGS RECOVERED**, review reattaching the
+original four VHDXs separately, then review the revised 48 GiB plan.
+This limited recovery requires the original boot and no attached virtual disks
+anywhere on the host. It never detaches another image automatically.
+
 ## Version 0.8.3 — Controlled write foundation
 
 Host preparation and production VHDX workflows retain their typed human

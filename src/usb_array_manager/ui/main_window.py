@@ -103,8 +103,9 @@ from usb_array_manager.ui.vhdx_together_worker import VhdxTogetherThread
 from usb_array_manager.ui.inventory_refresh import InventorySnapshot, inventory_key, safety_key, observe_production_files, describe_safety_change
 from usb_array_manager.ui.operation_feedback import OperationFeedback
 from usb_array_manager.services.storage_deployment import StorageDeploymentService
-from usb_array_manager.ui.storage_deployment import DeploymentDialog, AttachmentDialog
+from usb_array_manager.ui.storage_deployment import DeploymentDialog, AttachmentDialog, LogRecoveryDialog
 from usb_array_manager.services.deployment_attachments import AttachmentReview
+from usb_array_manager.services.deployment_log_recovery import LogRecoveryReview
 
 
 class DeviceScanThread(QThread):
@@ -395,6 +396,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.storage_deployment.continue_requested.connect(self._review_deployment_continuation)
         self._backend_tab.storage_deployment.revision_requested.connect(self._review_deployment_revision)
         self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
+        self._backend_tab.storage_deployment.log_recovery_requested.connect(self._review_deployment_log_recovery)
         self._backend_tab.open_deployment_requested.connect(self._open_storage_deployment)
         self._backend_tab.performance_requested.connect(
             lambda slot: self._start_vhdx_probe(slot, performance=True)
@@ -1187,12 +1189,20 @@ class MainWindow(QMainWindow):
         recorded = None
         status, stage = "RECOVERY REQUIRED", "UNTRUSTED"
         try:
-            recorded = self._deployment_service.store.load()["deployment"]
+            deployment_data = self._deployment_service.store.load()
+            recorded = deployment_data["deployment"]
             if recorded is None:
                 raise ValueError("Deployment file contains no deployment evidence.")
             stage = recorded["stage"]
             status = "RECORDED COMPLETE — live inspection required" if recorded["status"] == "COMPLETE" else "RECOVERY REQUIRED"
             tab.storage_deployment.set_result(dict(status=status, recorded=recorded, live=None))
+            if tab.storage_deployment.revisionable:
+                try:
+                    self._deployment_service._revision_source(deployment_data)
+                except Exception as error:
+                    tab.storage_deployment.continuation_blocker = str(error)
+                    tab.storage_deployment.set_result(dict(
+                        status=status, recorded=recorded, live=None, blockers=[str(error)]))
         except Exception as error:
             log_exception("Deployment presentation", "Recorded deployment evidence is unavailable; actions remain locked.", error)
             recorded = None
@@ -1341,6 +1351,10 @@ class MainWindow(QMainWindow):
         self._open_storage_deployment()
         self._start_deployment_worker("reattach_review", self._deployment_service.review_reattachment)
 
+    def _review_deployment_log_recovery(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("log_recovery_review", self._deployment_service.review_log_recovery)
+
     def _start_deployment_worker(self, action, function):
         if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
             return
@@ -1371,7 +1385,7 @@ class MainWindow(QMainWindow):
 
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
-        if action in {"review", "continue_review", "revision_review", "reattach_review"}:
+        if action in {"review", "continue_review", "revision_review", "reattach_review", "log_recovery_review"}:
             self._pending_deployment_review = result
             page.summary.setText(
                 "PRECHECK READY — existing pool verified; remaining stages awaiting confirmation"
@@ -1382,12 +1396,19 @@ class MainWindow(QMainWindow):
                 page.summary.setText("REVISED 48 GiB PRECHECK READY — awaiting new human confirmation")
             if action == "reattach_review":
                 page.summary.setText("ATTACHMENT-ONLY PRECHECK READY — awaiting separate human confirmation")
+            if action == "log_recovery_review":
+                page.summary.setText("VHDX LOG RECOVERY PRECHECK READY — backups and disposable-copy tests prepared; awaiting separate human confirmation")
             self._operation_feedback.notify = False
             self._operation_feedback.result(True, "Exact plan reviewed; awaiting human confirmation.")
             return
         if action in {"deploy", "continue", "revise"}:
             result = dict(status=result["status"], recorded=result, live=result["observed"], blockers=[])
         attached = action == "reattach"
+        logs_recovered = action == "log_recovery" and result.get("status") == "LOGS RECOVERED"
+        if action == "log_recovery":
+            recovery = result
+            result = dict(status=recovery["status"], recorded=self._deployment_service.store.load()["deployment"],
+                          live=None, log_recovery=recovery, blockers=[])
         if attached:
             recovery = result
             pool = recovery["observed"]["pool"]
@@ -1399,10 +1420,14 @@ class MainWindow(QMainWindow):
             self._refresh_recorded_deployment()
         page.set_result(result)
         if result.get("recorded"):
-            self._backend_tab.set_deployment_status(result["status"], result["recorded"]["stage"])
+            status = result["recorded"]["status"] if action == "log_recovery" else result["status"]
+            self._backend_tab.set_deployment_status(status, result["recorded"]["stage"])
         page.set_busy(True)
-        page.progress.setText(result["status"] + (" — " + "; ".join(result.get("blockers", [])) if result.get("blockers") else ""))
-        self._operation_feedback.result(attached or result["status"] in {"COMPLETE", "NOT DEPLOYED"}, page.progress.text())
+        if logs_recovered:
+            page.progress.setText("VHDX logs recovered and original identities verified. Review reattaching the original four VHDXs separately.")
+        else:
+            page.progress.setText(result["status"] + (" — " + "; ".join(result.get("blockers", [])) if result.get("blockers") else ""))
+        self._operation_feedback.result(logs_recovered or attached or result["status"] in {"COMPLETE", "NOT DEPLOYED"}, page.progress.text())
 
     def _deployment_failed(self, message):
         page = self._backend_tab.storage_deployment
@@ -1440,7 +1465,9 @@ class MainWindow(QMainWindow):
 
     def _confirm_storage_deployment(self, review):
         reattaching = isinstance(review, AttachmentReview)
-        dialog = AttachmentDialog(review, self) if reattaching else DeploymentDialog(review, self)
+        recovering_logs = isinstance(review, LogRecoveryReview)
+        dialog = (LogRecoveryDialog(review, self) if recovering_logs else
+                  AttachmentDialog(review, self) if reattaching else DeploymentDialog(review, self))
         try:
             confirmation = dialog.confirmation() if dialog.exec() == QDialog.DialogCode.Accepted else None
         finally:
@@ -1450,10 +1477,12 @@ class MainWindow(QMainWindow):
         if confirmation is not None and not self._closing:
             continuing = bool(review.payload.get("continuation"))
             revised = bool(review.payload.get("revision"))
-            execute = (self._deployment_service.reattach_members if reattaching else self._deployment_service.revise_deployment if revised else
+            execute = (self._deployment_service.recover_logs if recovering_logs else
+                       self._deployment_service.reattach_members if reattaching else self._deployment_service.revise_deployment if revised else
                        self._deployment_service.continue_deployment if continuing else self._deployment_service.deploy)
             self._start_deployment_worker(
-                "reattach" if reattaching else "revise" if revised else "continue" if continuing else "deploy", lambda log: execute(confirmation, log)
+                "log_recovery" if recovering_logs else "reattach" if reattaching else "revise" if revised else "continue" if continuing else "deploy",
+                lambda log: execute(confirmation, log)
             )
         else:
             self._backend_tab.storage_deployment.progress.setText("Deployment confirmation cancelled.")

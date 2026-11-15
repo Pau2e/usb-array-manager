@@ -416,6 +416,16 @@ ConvertTo-Json -InputObject @{
         """Read native file/image identity and current path without adopting attachments."""
         return self._prove_images(members, previous, refresh=False)
 
+    def verify_recovered(self, member, result):
+        """Reuse strict read-only post-replay proof before a later attachment."""
+        from usb_array_manager.services.vhdx_log_recovery_windows import WindowsLogRecoveryRunner
+
+        verifier = WindowsLogRecoveryRunner()
+        try:
+            verifier.verify_recovered(member, result)
+        finally:
+            verifier.close()
+
     def capture_attachment(self, member, previous):
         if member["path"] not in self.owned_attachments or member["path"] not in self.handles:
             raise ProductionError("Only this operation's proven attachment may refresh transient addresses.")

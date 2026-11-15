@@ -11,8 +11,9 @@ Read-only byte inspection found two checksum-valid headers on each original
 VHDX; the current sequence is 13 and LogGuid is nonzero on all four. This is a
 possible log-replay requirement, not proof of corruption, active log entries or
 recoverability. Header observations never replace native ownership proof.
-The flow remains blocked pending separately designed backup/recovery review.
-Do not retry opening the originals writable, repair or replay logs automatically.
+The separate human-confirmed backup/recovery workflow is now implemented; its
+source write has not run. Do not retry opening originals writable, repair or
+replay logs automatically outside this confirmation flow.
 The new vhdx-headers read-only diagnostic captures this evidence without native
 opening or writing; generic Access denied now explains this indicator in the GUI
 and preserves structured evidence in permanent logs.
@@ -28,6 +29,39 @@ The observability checkpoint passed a full 1016-case run (367/394/255), followed
 by 51 focused cases covering the final shared temporary-probe path correction.
 One of those cases is new after full-suite discovery: 1017 unique cases are
 covered overall. Static checks, compilation and whitespace checks passed.
+
+The current recovery extension reuses existing host identity, cleanup, persisted
+plan/manifest fingerprints, original operation chain and same-boot gates. Review
+creates byte-exact reference backups and distinct disposable copies, verifies
+the recovered copies' stable VHDX IDs/type/size, and requires new typed GUI
+authorization. Native information-only source opens permit Windows log replay
+only after durable intent and final per-source byte/identity validation. No
+attachment, pool creation, partition, format, deletion or automatic restoration
+is included. The generic native info reader remains strictly read-only.
+An independent write-once vhdx_log_recovery.json marker binds the existing
+mutation receipt, so an erased/changed receipt cannot be forgotten. Replay does
+not resolve or rewrite original deployment/failed-continuation evidence. A
+verified replay receipt binds later explicit attachment and 48 GiB revision.
+Recovery post-SHA is required for each still-detached member before attachment;
+after attachment, current strong native/file ownership applies because headers
+can legitimately change. Incomplete recovery blocks subsequent dispatch.
+
+The real preparation adapter was exercised against all four original files with
+strict read guards; all four disposable-copy proofs passed. Original full SHA
+values match the earlier preserved backup set and no original writable open or
+source mutation was dispatched. A human must reopen the updated Administrator
+GUI and confirm source log replay, then attachment and mirror revision separately.
+
+Validation passed all 1058 full-suite cases (422/319/317 isolated groups), then
+65 focused cases against the final copy-creation pinning correction. The latter
+includes one regression added after full-suite discovery, covering 1059 unique
+cases overall. Static critical checks, compilation and whitespace checks passed.
+Independent native/service/UI reviews found no remaining blocker within this
+limited scope. Final native preparation passed for all four real source files;
+an isolated disposable working image also passed the actual strict-guard→native
+replay→guard-restoration→readonly postverification cycle. The four production
+sources, original deployment document and both old receipt digests remain
+unchanged; no source-recovery marker has been created on the real PC.
 
 The new deployment service reuses production VHDX ownership, physical identity,
 cleanup gates, revision-checked state and mutation receipts. GUI review and

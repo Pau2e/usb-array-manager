@@ -88,8 +88,24 @@ class MutationJournal:
 
     def summary(self):
         operations = self.load()["operations"]
+        from usb_array_manager.services.deployment_log_recovery import (
+            LogRecoveryStore, OPERATION, validate_log_recovery_receipt,
+        )
+        from usb_array_manager.services.storage_deployment import StorageDeploymentService
+        marker = LogRecoveryStore(self.path.parent).load()["marker"]
+        if marker is not None and marker["operation_id"] not in operations:
+            raise StateError("Source log recovery marker has no original operation receipt.")
+        for record in operations.values():
+            if record["operation_type"] == OPERATION and record["status"] == "SUCCEEDED":
+                try:
+                    d = record["postcondition"]["previous_deployment"]
+                    source = StorageDeploymentService.revision_source(d, operations)
+                    if validate_log_recovery_receipt(d, operations, source, marker) is None:
+                        raise StateError("A completed source recovery requires its original intent marker.")
+                except (KeyError, TypeError, ValueError, RuntimeError) as error:
+                    raise StateError("Source log recovery receipt/marker is untrusted.") from error
         resolved = resolved_continuations(operations)
-        resolved.update(resolved_revisions(operations))
+        resolved.update(resolved_revisions(operations, log_marker=marker))
         # Earlier MUTATING records retained their PRECHECK text. Present the
         # durable intent to diagnostics without rewriting historical evidence.
         for identifier, record in operations.items():
@@ -106,6 +122,10 @@ class MutationJournal:
             r for identifier, r in operations.items()
             if r["status"] not in TERMINAL and identifier not in resolved
         ]
+        if marker is not None and operations[marker["operation_id"]]["status"] != "SUCCEEDED":
+            record = operations[marker["operation_id"]]
+            if not any(r["operation_id"] == record["operation_id"] for r in pending):
+                pending.append(dict(record, evidence_error="Source recovery intent requires review of its original outcome."))
         for identifier, record in operations.items():
             if record.get("operation_type") not in {"StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment"} or record["status"] != "SUCCEEDED":
                 continue
@@ -119,6 +139,7 @@ class MutationJournal:
             "pending": pending,
             "operations": operations,
             "resolved_operations": resolved,
+            "log_recovery_marker": marker,
         }
 
 
@@ -165,7 +186,7 @@ def resolved_continuations(operations):
     return resolved
 
 
-def resolved_revisions(operations):
+def resolved_revisions(operations, *, log_marker=None):
     from usb_array_manager.services.production_vhdx import digest
     from usb_array_manager.services.storage_deployment import StorageDeploymentService, DeploymentReview, verify_observation
 
@@ -175,7 +196,7 @@ def resolved_revisions(operations):
             continue
         try:
             result = record["postcondition"]
-            source = StorageDeploymentService.revision_with_attachments(result["previous_deployment"], operations)
+            source = StorageDeploymentService.revision_with_attachments(result["previous_deployment"], operations, log_marker=log_marker)
             binding = result["authorized"]["revision"]
             auth = json.loads(record["authorized_identity_snapshot"]["review"]["payload_json"])
             verify_observation(auth, result, result["observed"], "FINAL_VERIFIED")
@@ -282,7 +303,7 @@ def controlled_mutation(function):
         slot = getattr(getattr(authorization, "target", None), "slot", None)
         deployment_path = preparation.store.path.parent / "storage_deployment.json"
         if deployment_path.exists() and function.__qualname__ not in {
-            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members",
+            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members", "StorageDeploymentService.recover_logs",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."

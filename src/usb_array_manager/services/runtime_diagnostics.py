@@ -235,6 +235,10 @@ class RuntimeDiagnostics:
                 "storage_deployment.json", self.deployment.store.path,
                 lambda: {"deployment": self.deployment.store.load()["deployment"]},
             ))
+        from usb_array_manager.services.deployment_log_recovery import LogRecoveryStore
+        log_recovery = LogRecoveryStore(self.state_dir)
+        if log_recovery.path.exists():
+            sources.append(("vhdx_log_recovery.json", log_recovery.path, lambda: {"marker": log_recovery.load()["marker"]}))
         for filename, path, read in sources:
             try:
                 path.stat()
