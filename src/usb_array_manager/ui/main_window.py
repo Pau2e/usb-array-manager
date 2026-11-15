@@ -103,7 +103,8 @@ from usb_array_manager.ui.vhdx_together_worker import VhdxTogetherThread
 from usb_array_manager.ui.inventory_refresh import InventorySnapshot, inventory_key, safety_key, observe_production_files, describe_safety_change
 from usb_array_manager.ui.operation_feedback import OperationFeedback
 from usb_array_manager.services.storage_deployment import StorageDeploymentService
-from usb_array_manager.ui.storage_deployment import DeploymentDialog
+from usb_array_manager.ui.storage_deployment import DeploymentDialog, AttachmentDialog
+from usb_array_manager.services.deployment_attachments import AttachmentReview
 
 
 class DeviceScanThread(QThread):
@@ -393,6 +394,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.storage_deployment.inspect_requested.connect(self._inspect_storage_deployment)
         self._backend_tab.storage_deployment.continue_requested.connect(self._review_deployment_continuation)
         self._backend_tab.storage_deployment.revision_requested.connect(self._review_deployment_revision)
+        self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
         self._backend_tab.open_deployment_requested.connect(self._open_storage_deployment)
         self._backend_tab.performance_requested.connect(
             lambda slot: self._start_vhdx_probe(slot, performance=True)
@@ -1335,6 +1337,10 @@ class MainWindow(QMainWindow):
         self._open_storage_deployment()
         self._start_deployment_worker("revision_review", self._deployment_service.review_revision)
 
+    def _review_deployment_reattachment(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("reattach_review", self._deployment_service.review_reattachment)
+
     def _start_deployment_worker(self, action, function):
         if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
             return
@@ -1365,7 +1371,7 @@ class MainWindow(QMainWindow):
 
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
-        if action in {"review", "continue_review", "revision_review"}:
+        if action in {"review", "continue_review", "revision_review", "reattach_review"}:
             self._pending_deployment_review = result
             page.summary.setText(
                 "PRECHECK READY — existing pool verified; remaining stages awaiting confirmation"
@@ -1374,11 +1380,21 @@ class MainWindow(QMainWindow):
             page.details.setPlainText(result.describe())
             if action == "revision_review":
                 page.summary.setText("REVISED 48 GiB PRECHECK READY — awaiting new human confirmation")
+            if action == "reattach_review":
+                page.summary.setText("ATTACHMENT-ONLY PRECHECK READY — awaiting separate human confirmation")
             self._operation_feedback.notify = False
             self._operation_feedback.result(True, "Exact plan reviewed; awaiting human confirmation.")
             return
         if action in {"deploy", "continue", "revise"}:
             result = dict(status=result["status"], recorded=result, live=result["observed"], blockers=[])
+        attached = action == "reattach"
+        if attached:
+            recovery = result
+            pool = recovery["observed"]["pool"]
+            result = dict(status="RECOVERY REQUIRED", recorded=self._deployment_service.store.load()["deployment"],
+                          live=dict(pool_candidates=[dict(id=pool["id"], member_ids=pool["member_ids"], mirrors=[])]),
+                          attachment_recovery=recovery,
+                          blockers=["Original attachments and exact pool verified. Review the 48 GiB plan separately; mirror/NTFS are not created by reattachment."])
         if self._deployment_service.store.path.exists():
             self._refresh_recorded_deployment()
         page.set_result(result)
@@ -1386,7 +1402,7 @@ class MainWindow(QMainWindow):
             self._backend_tab.set_deployment_status(result["status"], result["recorded"]["stage"])
         page.set_busy(True)
         page.progress.setText(result["status"] + (" — " + "; ".join(result.get("blockers", [])) if result.get("blockers") else ""))
-        self._operation_feedback.result(result["status"] in {"COMPLETE", "NOT DEPLOYED"}, page.progress.text())
+        self._operation_feedback.result(attached or result["status"] in {"COMPLETE", "NOT DEPLOYED"}, page.progress.text())
 
     def _deployment_failed(self, message):
         page = self._backend_tab.storage_deployment
@@ -1423,7 +1439,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
 
     def _confirm_storage_deployment(self, review):
-        dialog = DeploymentDialog(review, self)
+        reattaching = isinstance(review, AttachmentReview)
+        dialog = AttachmentDialog(review, self) if reattaching else DeploymentDialog(review, self)
         try:
             confirmation = dialog.confirmation() if dialog.exec() == QDialog.DialogCode.Accepted else None
         finally:
@@ -1433,10 +1450,10 @@ class MainWindow(QMainWindow):
         if confirmation is not None and not self._closing:
             continuing = bool(review.payload.get("continuation"))
             revised = bool(review.payload.get("revision"))
-            execute = (self._deployment_service.revise_deployment if revised else
+            execute = (self._deployment_service.reattach_members if reattaching else self._deployment_service.revise_deployment if revised else
                        self._deployment_service.continue_deployment if continuing else self._deployment_service.deploy)
             self._start_deployment_worker(
-                "revise" if revised else "continue" if continuing else "deploy", lambda log: execute(confirmation, log)
+                "reattach" if reattaching else "revise" if revised else "continue" if continuing else "deploy", lambda log: execute(confirmation, log)
             )
         else:
             self._backend_tab.storage_deployment.progress.setText("Deployment confirmation cancelled.")

@@ -127,5 +127,5 @@ class ProductionReadinessTab(QWidget):
             "Review continuation from verified existing pool is available only when its evidence is eligible.",
             "At POOL_CREATED the remaining stages are mirror creation, GPT initialization, partition creation, NTFS format and I/O verification.",
             "Real storage changes require a fresh exact plan and typed human confirmation.",
-            "Startup attachment and reboot/reconnect recovery are not implemented.",
+            "Automatic startup attachment and reboot recovery are not implemented; manual same-boot reattachment requires separate confirmation.",
         ]))

@@ -131,6 +131,30 @@ two final missing-pool service/UI regressions after the power-event finding.
 Static checks, compilation and the rendered confirmation dialog passed.
 The live deployment document and failed operation receipt hashes are unchanged.
 
+The user subsequently authorized developing manual reattachment. The new
+attachment-only GUI flow is limited to the same boot and this proven original
+empty-pool history, with all four owned VHDXs detached. It reuses strong host/file
+ownership, state/cleanup gates and native permanent attachment. Fresh typed
+confirmation precedes revalidation and each attachment intent. No mirror/pool
+creation, partition, format, detach or deletion is part of this operation.
+The operation verifies the original pool ID and exact four-member membership,
+retains partial attachments on failure, and never retries a dispatched recovery.
+The original deployment/failed receipts remain unchanged. A separate successful
+recovery receipt binds refreshed transient object/address evidence to unchanged
+VHDX/Storage UniqueIds; 48 GiB review validates and binds that receipt afterward.
+Changes in any authorized historical receipt are now checked at each boundary,
+even if its status changes to a terminal status. No real attachment was run during
+development. The user must approve the live GUI attachment-only step.
+
+The final attachment-recovery checkpoint passed all 998 unique automated tests
+in three isolated groups (283/442/273), including 22 additions over the previous
+checkpoint. Coverage includes attachment-only dispatch, duplicate GUI requests,
+stale state/history, missing recovery receipts, partial failure and independent
+48 GiB authorization. Ruff critical checks (E9/F63/F7/F82), compilation and
+whitespace checks passed. The rendered attachment dialog was inspected. Live
+deployment and both source receipt digests remain unchanged; boot time remains
+2026-11-14T04:57:49.5000000Z. No real attachment was dispatched.
+
 ### v0.8.3 checkpoint
 
 Existing human-confirmed host and production services now persist operation

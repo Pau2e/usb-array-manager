@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager.services.storage_deployment import DeploymentConfirmation
+from usb_array_manager.services.deployment_attachments import AttachmentConfirmation
 
 
 class DeploymentDialog(QDialog):
@@ -60,11 +61,47 @@ class DeploymentDialog(QDialog):
         return DeploymentConfirmation(self.review, self.phrase.text())
 
 
+class AttachmentDialog(QDialog):
+    def __init__(self, review, parent=None):
+        super().__init__(parent)
+        self.review = review
+        self.setWindowTitle("Authorize reattachment of original VHDXs only")
+        self.resize(800, 650)
+        layout = QVBoxLayout(self)
+        description = QPlainTextEdit(review.describe())
+        description.setReadOnly(True)
+        layout.addWidget(description, 1)
+        self.acknowledge = QCheckBox("I authorize persistent attachment of these four original files only.")
+        layout.addWidget(self.acknowledge)
+        layout.addWidget(QLabel("Type exactly " + review.phrase))
+        self.phrase = QLineEdit()
+        layout.addWidget(self.phrase)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.execute = buttons.addButton("Reattach original members only", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.execute.setAutoDefault(False)
+        self.execute.setEnabled(False)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        self.phrase.textChanged.connect(self._validate)
+        self.acknowledge.toggled.connect(self._validate)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _validate(self):
+        self.execute.setEnabled(self.acknowledge.isChecked() and self.phrase.text() == self.review.phrase)
+
+    def confirmation(self):
+        if not self.acknowledge.isChecked():
+            raise ValueError("Explicit attachment-only acknowledgement is required.")
+        return AttachmentConfirmation(self.review, self.phrase.text())
+
+
 class DeploymentPage(QWidget):
     review_requested = Signal()
     inspect_requested = Signal()
     continue_requested = Signal()
     revision_requested = Signal()
+    reattach_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -88,14 +125,17 @@ class DeploymentPage(QWidget):
         self.inspect_button = QPushButton("Inspect deployment state (read-only)")
         self.continue_button = QPushButton("Review continuation from verified existing pool…")
         self.revision_button = QPushButton("Review revised 48 GiB mirror plan…")
+        self.reattach_button = QPushButton("Review reattaching the four original VHDXs…")
         self.review_button.clicked.connect(self.review_requested.emit)
         self.inspect_button.clicked.connect(self.inspect_requested.emit)
         self.continue_button.clicked.connect(self.continue_requested.emit)
         self.revision_button.clicked.connect(self.revision_requested.emit)
+        self.reattach_button.clicked.connect(self.reattach_requested.emit)
         layout.addWidget(self.review_button)
         layout.addWidget(self.inspect_button)
         layout.addWidget(self.continue_button)
         layout.addWidget(self.revision_button)
+        layout.addWidget(self.reattach_button)
         self.progress = QLabel("No deployment operation started.")
         self.progress.setWordWrap(True)
         layout.addWidget(self.progress)
@@ -106,6 +146,7 @@ class DeploymentPage(QWidget):
         self.pool_missing = False
         self.continue_button.setEnabled(False)
         self.revision_button.setEnabled(False)
+        self.reattach_button.setEnabled(False)
 
     def set_busy(self, busy):
         self.review_button.setEnabled(not busy and not self.recorded)
@@ -116,6 +157,7 @@ class DeploymentPage(QWidget):
         self.continue_button.setToolTip(blocker)
         self.revision_button.setEnabled(not busy and self.revisionable and not blocker)
         self.revision_button.setToolTip(blocker)
+        self.reattach_button.setEnabled(not busy and self.revisionable and self.pool_missing and not self.continuation_blocker)
 
     def set_result(self, result):
         recorded = result.get("recorded")

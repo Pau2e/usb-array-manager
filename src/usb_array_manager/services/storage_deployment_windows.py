@@ -2,6 +2,7 @@
 
 import ctypes as C
 import json
+import time
 from ctypes import wintypes as W
 
 from usb_array_manager.services.production_vhdx import ProductionError, token
@@ -413,15 +414,31 @@ ConvertTo-Json -InputObject @{
 
     def prove_images(self, members, previous):
         """Read native file/image identity and current path without adopting attachments."""
+        return self._prove_images(members, previous, refresh=False)
+
+    def capture_attachment(self, member, previous):
+        if member["path"] not in self.owned_attachments or member["path"] not in self.handles:
+            raise ProductionError("Only this operation's proven attachment may refresh transient addresses.")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                return self._prove_images({str(member["slot"]): member}, {str(member["slot"]): previous}, refresh=True)[str(member["slot"])]
+            except AttachmentDiscoveryPending:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
+
+    def _prove_images(self, members, previous, *, refresh):
         physical = self._query(
             "$ErrorActionPreference='Stop'\n"
             "@(Get-PhysicalDisk | ForEach-Object { [pscustomobject]@{ "
             "id=[string]$_.UniqueId; object_id=[string]$_.ObjectId; "
-            "device_id=[string]$_.DeviceId; bus=[string]$_.BusType; health=[string]$_.HealthStatus } })"
+            "device_id=[string]$_.DeviceId; bus=[string]$_.BusType; health=[string]$_.HealthStatus; size=[uint64]$_.Size; can_pool=$_.CanPool } })"
             " | ConvertTo-Json -Depth 5 -Compress"
         )
         if not isinstance(physical, list):
             raise ProductionError("Current physical-disk inventory is untrusted.")
+        result = {}
         for slot, member in members.items():
             self.assert_owned(member)
             if not self.is_attached(member["path"]):
@@ -435,10 +452,25 @@ ConvertTo-Json -InputObject @{
                 self.kernel.CloseHandle(handle)
             expected = previous[slot]
             matches = [p for p in physical if token(p.get("id")) == token(expected["physical_unique_id"])]
+            if refresh and not matches:
+                raise AttachmentDiscoveryPending("Waiting for the exact newly attached Storage UniqueId.")
             if len(matches) != 1 or (
-                token(matches[0]["object_id"]) != token(expected["physical_object_id"])
+                (not refresh and token(matches[0]["object_id"]) != token(expected["physical_object_id"]))
                 or token(buffer.value) != token(r"\\.\PhysicalDrive" + matches[0]["device_id"])
                 or matches[0]["bus"].replace(" ", "") != "FileBackedVirtual"
                 or matches[0]["health"] != "Healthy"
             ):
                 raise ProductionError("Deployed file/native attachment/Storage UniqueId relationship changed.")
+            if refresh:
+                if (token(expected["physical_unique_id"]) != token(member["virtual_identity"]["physical_unique_id"])
+                    or not matches[0]["object_id"] or matches[0]["size"] != member["logical_bytes"]
+                    or token(self._physical_path(member["path"])) != token(buffer.value)):
+                    raise ProductionError("New attachment ownership, size or native handle relationship is unproven.")
+                result[slot] = dict(expected, physical_object_id=matches[0]["object_id"],
+                                    physical_device_id=matches[0]["device_id"], disk_number=int(matches[0]["device_id"]),
+                                    device_path=buffer.value, can_pool=matches[0]["can_pool"])
+        return result
+
+
+class AttachmentDiscoveryPending(ProductionError):
+    pass

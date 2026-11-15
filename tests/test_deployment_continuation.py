@@ -1,4 +1,5 @@
 import copy
+import json
 import unittest
 import uuid
 from dataclasses import replace
@@ -8,6 +9,7 @@ import test_storage_deployment as deployment
 from usb_array_manager.services.mutation_receipts import Receipt
 from usb_array_manager.services.state_file import StateFile
 from usb_array_manager.services.storage_deployment import DeploymentConfirmation, DeploymentError
+from usb_array_manager.services.production_vhdx import digest
 
 
 def stop_after_verified_pool(service):
@@ -42,6 +44,22 @@ class DeploymentContinuationTests(unittest.TestCase):
     def confirmation(self):
         review = self.service.review_continuation()
         return DeploymentConfirmation(review, review.phrase)
+
+    def test_extra_ancestor_cannot_authorize_an_unrelated_pending_operation(self):
+        c = self.confirmation()
+        data = self.receipts.load()
+        foreign = copy.deepcopy(data["operations"][self.source_id])
+        foreign["operation_id"] = uuid.uuid4().hex
+        foreign["operation_type"] = "ProductionVhdxService.create"
+        data["operations"][foreign["operation_id"]] = foreign
+        StateFile(self.receipts.path).commit(data)
+        plan = c.review.payload
+        plan["continuation"]["ancestors"] = [dict(operation_id=foreign["operation_id"], receipt_digest=digest(foreign))]
+        review = type(c.review)(json.dumps(plan))
+        calls = list(self.runner.mutations)
+        with self.assertRaises(DeploymentError):
+            self.service.continue_deployment(DeploymentConfirmation(review, review.phrase))
+        self.assertEqual(self.runner.mutations, calls)
 
     def test_readonly_review_preserves_state_receipts_and_existing_objects(self):
         state = self.service.store.path.read_bytes()

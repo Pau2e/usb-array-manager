@@ -678,7 +678,8 @@ class PreparationUiTests(unittest.TestCase):
             any("format all" in label or "deploy array" in label for label in labels)
         )
         self.assertIn("Storage Spaces deployment tab (typed confirmation)", page.capabilities.text())
-        self.assertIn("Startup attachment and reboot/reconnect recovery are not implemented", page.capabilities.text())
+        self.assertIn("Automatic startup attachment and reboot recovery are not implemented", page.capabilities.text())
+        self.assertIn("Manual same-boot reattachment requires separate confirmation", page.capabilities.text())
 
 
 class PreparationWindowTests(unittest.TestCase):

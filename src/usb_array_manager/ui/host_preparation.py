@@ -329,7 +329,8 @@ class HostPreparationPage(QWidget):
         self.capabilities = QLabel(
             "Production VHDX file creation and verification: separate Production VHDX files tab (typed confirmation).\n"
             "Storage Spaces mirror / final NTFS volume: separate Storage Spaces deployment tab (typed confirmation).\n"
-            "Startup attachment and reboot/reconnect recovery are not implemented."
+            "Automatic startup attachment and reboot recovery are not implemented.\n"
+            "Manual same-boot reattachment requires separate confirmation in Storage Spaces deployment."
         )
         self.capabilities.setWordWrap(True)
         layout.addWidget(self.capabilities)

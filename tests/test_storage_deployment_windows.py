@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import test_production_windows as production_windows
@@ -63,6 +64,35 @@ class DeploymentWindowsTests(unittest.TestCase):
         with self.assertRaises(OSError):
             runner.assert_owned(member)
         self.assertNotIn(2, [call.args[1] for call in runner._info.call_args_list])
+
+    def test_only_owned_new_attachment_may_refresh_transient_object_address(self):
+        fixture, runner, member = self.owned_runner()
+        member.update(slot=1, virtual_identity=dict(physical_unique_id="owned-storage-id"))
+        runner.owned_attachments = {member["path"]}
+        runner.handles = {member["path"]: fixture.handle}
+        runner._open_image.side_effect = None
+        runner._open_image.return_value = fixture.handle
+        def physical_path(handle, size, buffer):
+            buffer.value = r"\\.\PhysicalDrive8"
+            return 0
+        runner.virtual = SimpleNamespace(GetVirtualDiskPhysicalPath=Mock(side_effect=physical_path))
+        row = dict(id="owned-storage-id", object_id="new-object", device_id="8",
+                   bus="File Backed Virtual", health="Healthy", size=member["logical_bytes"], can_pool=False)
+        runner._query = Mock(return_value=[row])
+        old = dict(physical_unique_id="owned-storage-id", physical_object_id="old-object", image_id=fixture.stable)
+        with self.assertRaises(ProductionError):
+            runner.prove_images({"1": member}, {"1": old})
+        refreshed = runner.capture_attachment(member, old)
+        self.assertEqual(refreshed["physical_unique_id"], old["physical_unique_id"])
+        self.assertEqual(refreshed["image_id"], old["image_id"])
+        self.assertEqual(refreshed["physical_object_id"], "new-object")
+        self.assertFalse(refreshed["can_pool"])
+        member["virtual_identity"]["physical_unique_id"] = "foreign-id"
+        with self.assertRaises(ProductionError):
+            runner.capture_attachment(member, old)
+        runner.owned_attachments.clear()
+        with self.assertRaises(ProductionError):
+            runner.capture_attachment(member, old)
 
     def run_powershell(self, script):
         with tempfile.TemporaryDirectory() as folder:

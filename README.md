@@ -35,6 +35,16 @@ pool with no mirror, no storage jobs and current provider capacity. It never
 reattaches missing members or recreates a missing pool. If inspection cannot find
 the pool, revision remains locked until separately authorized attachment recovery.
 
+For the recorded pre-mirror failure after a same-boot USB disconnect, **Inspect
+deployment state (read-only)** first. If the pool is missing, **Review reattaching
+the four original VHDXs…** checks all four files detached, exact file/VHDX/USB
+ownership, unchanged history, clear cleanup, no storage jobs and unrelated pools.
+A separate typed REATTACH confirmation authorizes persistent attachment only.
+The same original pool and four members must then be rediscovered and verified.
+Review the 48 GiB mirror plan separately afterward. Mixed/unowned attachments,
+reboots, partial earlier recovery and identity ambiguity require further review;
+there is no automatic retry, startup attachment, pool recreation or formatting.
+
 ## Version 0.8.3 — Controlled write foundation
 
 Host preparation and production VHDX workflows retain their typed human

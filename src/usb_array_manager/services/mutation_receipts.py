@@ -148,6 +148,7 @@ def resolved_continuations(operations):
                 and digest(previous) == source["deployment_digest"] == binding["deployment_digest"]
                 and previous["operation_id"] == source["operation_id"] == binding["operation_id"]
                 and previous["stage"] == "POOL_CREATED" and previous["pending_stage"] is None
+                and set(binding) == {"operation_id", "receipt_digest", "deployment_digest", "pool_id", "boot_time", "state_revision", "observed_digest"}
                 and authorized == result["authorized"]
                 and record["authorized_identity_snapshot"]["phrase"] ==
                 "CONTINUE STORAGE MIRROR " + authorized["deployment_id"][:8].upper()
@@ -174,7 +175,7 @@ def resolved_revisions(operations):
             continue
         try:
             result = record["postcondition"]
-            source = StorageDeploymentService.revision_source(result["previous_deployment"], operations)
+            source = StorageDeploymentService.revision_with_attachments(result["previous_deployment"], operations)
             binding = result["authorized"]["revision"]
             auth = json.loads(record["authorized_identity_snapshot"]["review"]["payload_json"])
             verify_observation(auth, result, result["observed"], "FINAL_VERIFIED")
@@ -184,6 +185,7 @@ def resolved_revisions(operations):
                 and result["io_verified"] is True and result["operation_id"] == identifier
                 and auth == result["authorized"] and auth["size"] == 48 * 1024**3
                 and record["authorized_identity_snapshot"]["phrase"] == DeploymentReview(json.dumps(auth)).phrase
+                and set(binding) == set(source) | {"boot_time", "state_revision", "observed_digest"}
                 and all(binding.get(k) == v for k, v in source.items())
                 and result["revised_from"] == {k: source[k] for k in ("operation_id", "receipt_digest", "deployment_digest", "ancestors")}
                 and [s["command"] for s in record["steps"]] == [
@@ -280,7 +282,7 @@ def controlled_mutation(function):
         slot = getattr(getattr(authorization, "target", None), "slot", None)
         deployment_path = preparation.store.path.parent / "storage_deployment.json"
         if deployment_path.exists() and function.__qualname__ not in {
-            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment",
+            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."
