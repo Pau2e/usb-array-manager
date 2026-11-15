@@ -1,5 +1,6 @@
 """Human-confirmed attachment of an immutable, successfully deployed array."""
 import json
+import time
 from dataclasses import dataclass
 
 from usb_array_manager.services.application_logging import logged_operation, operation_metadata, safety_event, log_exception
@@ -21,11 +22,13 @@ class RecoveryReview:
 
     @property
     def phrase(self):
+        if self.payload.get('continuation'):
+            return 'CONTINUE EXISTING ARRAY ' + self.payload['deployment_id'][:8].upper()
         return "RECOVER EXISTING ARRAY " + self.payload['deployment_id'][:8].upper()
 
     def describe(self):
         p = self.payload
-        return '\n'.join([
+        lines = [
             'Reattach ONLY the exact existing detached production VHDXs.',
             'Preserve already proven attachments, the existing pool, mirror, partition and NTFS volume.',
             'No creation, replacement, formatting, repair, detach or drive-letter reassignment.',
@@ -33,7 +36,14 @@ class RecoveryReview:
             'Volume: ' + p['identities']['volume_id'],
             *[f"Slot {s}: {r['attachment']} — {r['path']}" for s, r in p['slots'].items()],
             'Any uncertain attachment intent requires human reconciliation; no automatic replay.',
-        ])
+        ]
+        if p.get('continuation'):
+            lines += ['Preserve verified slots: ' + ', '.join(p['continuation']['preserved']),
+                      'Attach ONLY remaining original slots: ' + ', '.join(p['continuation']['remaining']),
+                      'Windows has a suspended job belonging to this exact mirror, or storage is quiet.',
+                      'Attaching the original member may let Windows resume its existing background synchronization.',
+                      'No Repair, Resume-StorageJob, cancellation or other job mutation command is issued.']
+        return '\n'.join(lines)
 
 
 @dataclass(frozen=True)
@@ -75,7 +85,7 @@ class ArrayRecoveryService:
             raise ProductionError('Incomplete array recovery evidence.')
         return data
 
-    def _anchor(self):
+    def _anchor(self, allowed=None):
         data = self.deployment.store.load()
         d = data['deployment']
         journal = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json').summary()
@@ -84,22 +94,30 @@ class ArrayRecoveryService:
                 or not receipt or receipt['status'] != 'SUCCEEDED' or digest(receipt['postcondition']) != digest(d)):
             raise ProductionError('Recovery requires the original proven successful deployment receipt.')
         current = operation_metadata()['operation_id']
+        if allowed:
+            old_receipt = journal['operations'].get(allowed['operation_id'])
+            if not old_receipt or digest(old_receipt) != allowed['receipt_digest'] or digest(d) != allowed['deployment_digest']:
+                raise ProductionError('Authorized recovery continuation history changed.')
+            if digest(receipt) != allowed['deployment_receipt_digest']:
+                raise ProductionError('Original deployment receipt changed after continuation review.')
         blockers = ['An interrupted or untrusted mutation requires human review before recovery.'] if any(
-            r['operation_id'] != current for r in journal['pending']) else []
+            r['operation_id'] != current and not (allowed and r['operation_id'] == allowed['operation_id']
+                and digest(r) == allowed['receipt_digest']) for r in journal['pending']) else []
         if digest(self.production.manifest.load()) != d['authorized']['manifest_digest']:
             raise ProductionError('Production manifest changed since deployment.')
         state = self.load()
         old = state['recovery']
         if old and old['operation_id'] != current:
             record = journal['operations'].get(old['operation_id'])
-            if (old['status'] != 'RECOVERED' or not record or record['status'] != 'SUCCEEDED'
+            permitted = allowed and old['operation_id'] == allowed['operation_id'] and digest(old) == allowed['recovery_digest']
+            if not permitted and (old['status'] != 'RECOVERED' or not record or record['status'] != 'SUCCEEDED'
                     or digest(record['postcondition']) != digest(old)):
                 blockers.append('Previous recovery has no proven successful terminal receipt; human review required.')
         ProbeCleanupGate(self.preparation.store).require_clear()
         return data, d, blockers, state._revision
 
-    def _observe(self, runner):
-        data, d, history_blockers, recovery_revision = self._anchor()
+    def _observe(self, runner, allowed=None):
+        data, d, history_blockers, recovery_revision = self._anchor(allowed)
         plan = json.loads(json.dumps(d['authorized']))
         devices = self.production.detector()
         rows, proof, blockers, hosts = {}, {}, [], []
@@ -165,7 +183,7 @@ class ArrayRecoveryService:
         if history_blockers:
             blockers.extend(history_blockers)
             status = 'RECOVERY REQUIRED'
-        result = dict(status=status, slots=rows, member_proof=proof, live=live, blockers=blockers,
+        result = dict(status=status, slots=rows, member_proof=proof, live=live, blockers=blockers, history_blockers=history_blockers,
                       deployment_id=plan['deployment_id'], identities=d['identities'], backend_plan=plan,
                       source=dict(deployment_digest=digest(d), state_revision=data['_state_revision'],
                                   fingerprints=self.deployment._fingerprints()),
@@ -178,6 +196,18 @@ class ArrayRecoveryService:
             runner = self.deployment.runner_factory()
             try:
                 result = self._observe(runner)
+                if result['status'] == 'RECOVERY REQUIRED':
+                    try:
+                        from usb_array_manager.services.recovery_continuation import source_for_service
+                        source = source_for_service(self)
+                        eligible = dict(result, status='READY TO REATTACH',
+                                        blockers=[b for b in result['blockers'] if b not in result['history_blockers']])
+                        self._check_prefix(eligible, source)
+                        result['continuation_jobs'] = runner.recovery_attach_jobs(result['backend_plan'], result['identities'])
+                        result['continuation_ready'] = True
+                        result['continuation_remaining'] = source['remaining']
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+                        result['continuation_blocker'] = str(error)
                 safety_event('array_recovery_observation', result=result['status'], details=result)
                 return result
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
@@ -212,6 +242,48 @@ class ArrayRecoveryService:
     @logged_operation
     @controlled_mutation
     def recover(self, confirmation, log=lambda _: None):
+        if isinstance(confirmation, RecoveryConfirmation) and confirmation.review.payload.get('continuation'):
+            raise ProductionError('Use the separately confirmed continuation service.')
+        return self._execute(confirmation, log)
+
+    @logged_operation
+    def review_continuation(self, log=lambda _: None):
+        from usb_array_manager.services.recovery_continuation import source_for_service
+        with self.preparation.store.exclusive():
+            source = source_for_service(self)
+            runner = self.deployment.runner_factory()
+            try:
+                result = self._observe(runner, source)
+                self._check_prefix(result, source)
+                result['continuation'] = source
+                result['recovery_jobs'] = runner.recovery_attach_jobs(result['backend_plan'], result['identities'])
+                result['binding'] = self._binding(result)
+                return RecoveryReview(json.dumps(result, sort_keys=True))
+            finally:
+                runner.close()
+
+    @staticmethod
+    def _check_prefix(observed, source):
+        if (observed['status'] != 'READY TO REATTACH' or observed['blockers']
+                or observed['boot_time'] != source['boot_time']
+                or set(observed['member_proof']) != set(source['preserved'])
+                or any(not ArrayRecoveryService._same_attachment(p, observed['member_proof'][s])
+                       for s, p in source['preserved'].items())
+                or [s for s in sorted(observed['slots']) if observed['slots'][s]['attachment'] == 'DETACHED'] != source['remaining']):
+            raise ProductionError('The verified attached prefix or remaining original members changed.')
+
+    @logged_operation
+    @controlled_mutation
+    def continue_recovery(self, confirmation, log=lambda _: None):
+        from usb_array_manager.services.recovery_continuation import source_for_service
+        if not isinstance(confirmation, RecoveryConfirmation) or not confirmation.review.payload.get('continuation'):
+            raise ProductionError('A separate typed partial-recovery continuation is required.')
+        source = source_for_service(self)
+        if confirmation.review.payload['continuation'] != source:
+            raise ProductionError('Continuation source changed after review.')
+        return self._execute(confirmation, log, allowed=source)
+
+    def _execute(self, confirmation, log, *, allowed=None):
         if not isinstance(confirmation, RecoveryConfirmation):
             raise ProductionError('Separate human recovery confirmation is required.')
         confirmation.check()
@@ -221,16 +293,24 @@ class ArrayRecoveryService:
             state = self.load()
             started = False
             try:
-                current = self._observe(runner)
+                log('Revalidating the original array; no new attachment has been dispatched.')
+                current = self._observe(runner, allowed)
                 if (current['status'] != 'READY TO REATTACH' or self._binding(current) != approved['binding']
                         or self._binding(approved) != approved['binding']):
                     raise ProductionError('Recovery identity, state, boot or topology changed after confirmation.')
                 if self.preparation.elevated() is not True:
                     raise ProductionError('Administrator rights are required for recovery attachment.')
-                if runner.no_storage_jobs() is not True:
+                if allowed:
+                    self._check_prefix(current, allowed)
+                    if runner.recovery_attach_jobs(approved['backend_plan'], approved['identities']) != approved['recovery_jobs']:
+                        raise ProductionError('Authorized suspended job state changed after confirmation.')
+                elif runner.no_storage_jobs() is not True:
                     raise ProductionError('Active or unknown storage jobs block recovery attachment.')
                 r = dict(operation_metadata(), status='MUTATING', source=approved['source'], authorized=approved,
                          actions=[], updated_at=now())
+                if allowed:
+                    r.update(continued_from=allowed, previous_recovery=json.loads(json.dumps(state['recovery'])),
+                             deployment_snapshot=json.loads(json.dumps(self.deployment.store.load()['deployment'])))
                 state['recovery'] = r
                 StateFile(self.path).commit(state)
                 started = True
@@ -238,13 +318,18 @@ class ArrayRecoveryService:
                 for slot in sorted(approved['slots']):
                     if approved['slots'][slot]['attachment'] == 'ATTACHED':
                         continue
-                    fresh = self._observe(runner)
+                    log('Slot ' + slot + ': checking original file, preserved members, pool and storage jobs.')
+                    fresh = self._observe(runner, allowed)
+                    if fresh['recovery_revision'] != state._revision:
+                        raise ProductionError('Recovery state changed before attachment intent.')
                     if seen_pool and not fresh['pool_present']:
                         raise ProductionError('The proven existing pool disappeared during recovery; preserve partial results.')
                     seen_pool = seen_pool or fresh['pool_present']
                     if fresh['source'] != approved['source'] or fresh['boot_time'] != approved['boot_time'] or fresh['blockers']:
                         raise ProductionError('Recovery source or member proof changed before attachment.')
-                    if fresh['backend_plan'] != approved['backend_plan'] or runner.no_storage_jobs() is not True:
+                    jobs_match = (runner.recovery_attach_jobs(approved['backend_plan'], approved['identities']) == approved['recovery_jobs']
+                                  if allowed else runner.no_storage_jobs() is True)
+                    if fresh['backend_plan'] != approved['backend_plan'] or not jobs_match:
                         raise ProductionError('Topology or storage jobs block recovery attachment.')
                     for previous in r['actions']:
                         if not self._same_attachment(fresh['member_proof'].get(previous['slot']), previous['proof']):
@@ -255,9 +340,12 @@ class ArrayRecoveryService:
                     if fresh['slots'][slot]['attachment'] != 'DETACHED':
                         raise ProductionError('Unowned intervening attachment; no adoption.')
                     mutation_step('RECOVER_ATTACH_SLOT_' + slot, fresh)
+                    log('Slot ' + slot + ': durable intent saved; final target and job revalidation before attach.')
                     # Re-observe immediately after durable intent, before native dispatch.
-                    again = self._observe(runner)
-                    if self._binding(again) != self._binding(fresh) or runner.no_storage_jobs() is not True:
+                    again = self._observe(runner, allowed)
+                    jobs_match = (runner.recovery_attach_jobs(approved['backend_plan'], approved['identities']) == approved['recovery_jobs']
+                                  if allowed else runner.no_storage_jobs() is True)
+                    if self._binding(again) != self._binding(fresh) or not jobs_match:
                         raise ProductionError('Recovery target changed immediately before native attachment.')
                     member = approved['backend_plan']['members'][slot]
                     runner.attach(member, permanent=True)
@@ -266,8 +354,25 @@ class ArrayRecoveryService:
                     StateFile(self.path).commit(state)
                     mutation_result(dict(slot=slot, attached=True), proof)
                     log('Slot ' + slot + ': existing production attachment verified.')
-                final = self._observe(runner)
-                if final['status'] != 'RECOVERED' or final['source'] != approved['source']:
+                final = self._observe(runner, allowed)
+                if allowed:
+                    # Bounded observation only. Windows owns its background job;
+                    # no repair/resume/cancel command is sent by this application.
+                    for attempt in range(6):
+                        if final['status'] == 'RECOVERED' and runner.no_storage_jobs() is True:
+                            break
+                        if len(final['member_proof']) != 4 or final['source'] != approved['source']:
+                            raise ProductionError('Original member proof changed while awaiting final recovery verification.')
+                        log('Waiting for Windows background synchronization; read-only verification ' + str(attempt + 1) + '/6.')
+                        time.sleep(1)
+                        final = self._observe(runner, allowed)
+                    if runner.no_storage_jobs() is not True:
+                        raise ProductionError('Existing Windows storage job has not reached a proven successful terminal state.')
+                    if any(not self._same_attachment(p, final['member_proof'].get(s)) for s, p in allowed['preserved'].items()) or any(
+                            not self._same_attachment(a['proof'], final['member_proof'].get(a['slot'])) for a in r['actions']):
+                        raise ProductionError('A proven attachment changed during final recovery verification.')
+                    final['storage_jobs_quiet'] = True
+                if final['status'] != 'RECOVERED' or final['source'] != approved['source'] or final['boot_time'] != approved['boot_time']:
                     raise ProductionError('Existing pool/mirror/NTFS could not be proven after attachment.')
                 r.update(status='RECOVERED', result=final, updated_at=now())
                 StateFile(self.path).commit(state)

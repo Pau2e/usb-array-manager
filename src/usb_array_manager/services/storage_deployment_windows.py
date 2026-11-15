@@ -525,6 +525,25 @@ $rows=@($pool | Get-VirtualDisk | ForEach-Object {
 ConvertTo-Json -InputObject $rows -Depth 8 -Compress
 """)
 
+    def recovery_attach_jobs(self, plan, identities):
+        from usb_array_manager.services.recovery_continuation import validate_attach_jobs
+        if self.no_storage_jobs() is True:
+            return dict(mode='QUIET', jobs=[])
+        jobs = self._query(r"""
+$ErrorActionPreference='Stop'
+$rows=@(Get-StorageJob | ForEach-Object {
+    $j=$_; $v=@(Get-VirtualDisk -StorageJob $j)
+    [pscustomobject]@{id=[string]$j.UniqueId; object_id=[string]$j.ObjectId; name=[string]$j.Name
+        state=[string]$j.JobState; operational=@($j.OperationalStatus | ForEach-Object {[string]$_})
+        percent=$j.PercentComplete; error=$j.ErrorCode; description=$j.ErrorDescription
+        background=$j.IsBackgroundTask; processed=$j.BytesProcessed; total=$j.BytesTotal
+        mirrors=@($v | ForEach-Object {[pscustomobject]@{id=[string]$_.UniqueId
+            pool_ids=@($_ | Get-StoragePool | ForEach-Object {[string]$_.UniqueId})}})}
+})
+ConvertTo-Json -InputObject $rows -Depth 8 -Compress
+""")
+        return validate_attach_jobs(jobs, plan, identities)
+
     def verify_recovered(self, member, result):
         """Reuse strict read-only post-replay proof before a later attachment."""
         from usb_array_manager.services.vhdx_log_recovery_windows import WindowsLogRecoveryRunner

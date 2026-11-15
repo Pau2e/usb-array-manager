@@ -402,6 +402,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.array_recovery.inspect_requested.connect(lambda: self._start_array_recovery('inspect'))
         self._backend_tab.array_recovery.review_requested.connect(lambda: self._start_array_recovery('review'))
         self._backend_tab.array_recovery.disconnect_requested.connect(lambda: self._start_array_recovery('disconnect'))
+        self._backend_tab.array_recovery.continue_requested.connect(lambda: self._start_array_recovery('continue_review'))
         self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
         self._backend_tab.storage_deployment.attachment_resume_requested.connect(self._review_deployment_attachment_resume)
         self._backend_tab.storage_deployment.log_recovery_requested.connect(self._review_deployment_log_recovery)
@@ -1377,7 +1378,8 @@ class MainWindow(QMainWindow):
         if self._storage_job_active() or self._closing or self._inventory_blocks_actions():
             return
         service = self._array_recovery_service
-        function = {'inspect': service.inspect, 'review': service.review, 'disconnect': service.prepare_disconnect}[action]
+        function = {'inspect': service.inspect, 'review': service.review, 'disconnect': service.prepare_disconnect,
+                    'continue_review': service.review_continuation}[action]
         self._backend_tab.workflow_tabs.setCurrentWidget(self._backend_tab.array_recovery)
         self._start_deployment_worker('recovery_' + action, function)
 
@@ -1435,11 +1437,12 @@ class MainWindow(QMainWindow):
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
         if action.startswith('recovery_'):
-            self._pending_array_recovery_review = result if action == 'recovery_review' else None
-            if action != 'recovery_review':
+            reviewing = action in {'recovery_review', 'recovery_continue_review'}
+            self._pending_array_recovery_review = result if reviewing else None
+            if not reviewing:
                 self._backend_tab.array_recovery.set_result(result.get('result', result))
-            self._operation_feedback.result(action == 'recovery_review' or result['status'] in {'RECOVERED','READY TO REATTACH'},
-                                            'Recovery review ready' if action == 'recovery_review' else result['status'])
+            self._operation_feedback.result(reviewing or result['status'] in {'RECOVERED','READY TO REATTACH'},
+                                            'Recovery review ready' if reviewing else result['status'])
             return
         if action in {"review", "continue_review", "revision_review", "finalization_review", "reattach_review", "attachment_resume_review", "log_recovery_review"}:
             self._pending_deployment_review = result
@@ -1545,7 +1548,9 @@ class MainWindow(QMainWindow):
                 self._production_review_active = False
                 self._set_storage_controls_busy(False)
             if confirmation is not None:
-                self._start_deployment_worker('recovery_execute', lambda log: self._array_recovery_service.recover(confirmation, log))
+                execute = (self._array_recovery_service.continue_recovery if pending_recovery.payload.get('continuation')
+                           else self._array_recovery_service.recover)
+                self._start_deployment_worker('recovery_execute', lambda log: execute(confirmation, log))
         if self._closing:
             QTimer.singleShot(0, self.close)
 

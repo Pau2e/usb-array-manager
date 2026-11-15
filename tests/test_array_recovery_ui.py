@@ -46,6 +46,21 @@ class RecoveryUiTests(unittest.TestCase):
         page.set_result(dict(status='RECOVERED',slots={},blockers=[],live=None,disconnect=dict(executable=False)))
         self.assertIn('keep all USB members connected',page.summary.text())
 
+    def test_continuation_has_separate_phrase_and_busy_gate(self):
+        review=RecoveryReview(json.dumps(dict(deployment_id='abcd1234',identities=dict(pool_id='p',mirror_id='m',volume_id='v'),
+            slots={},continuation=dict(preserved={'1':{},'2':{},'3':{}},remaining=['4']))))
+        dialog=RecoveryDialog(review);self.addCleanup(dialog.close)
+        self.assertIn('CONTINUE EXISTING ARRAY',review.phrase)
+        self.assertFalse(dialog.acknowledge.isChecked())
+        self.assertIn('Windows may resume',dialog.acknowledge.text())
+        dialog.acknowledge.setChecked(True);dialog.phrase.setText('RECOVER EXISTING ARRAY ABCD1234')
+        self.assertFalse(dialog.execute.isEnabled())
+        page=RecoveryPage();self.addCleanup(page.close)
+        page.set_result(dict(status='RECOVERY REQUIRED',slots={},live=None,blockers=['history retained'],
+                             continuation_ready=True,continuation_remaining=['4']))
+        self.assertTrue(page.continue_button.isEnabled())
+        page.set_busy(True);self.assertFalse(page.continue_button.isEnabled())
+
 
 class RecoveryWorkerUiTests(unittest.TestCase):
     def setUp(self):
@@ -71,6 +86,24 @@ class RecoveryWorkerUiTests(unittest.TestCase):
             page.review_button.click()
             self.fixture.finish()
         self.service.review.assert_called_once()
+        self.service.recover.assert_not_called()
+
+    def test_confirmed_continuation_dispatches_only_specialized_service(self):
+        page=self.window._backend_tab.array_recovery
+        self.window._backend_tab.workflow_tabs.setCurrentWidget(page)
+        review=RecoveryReview(json.dumps(dict(deployment_id='abcd1234',identities=dict(pool_id='p',mirror_id='m',volume_id='v'),
+            slots={},continuation=dict(preserved={'1':{},'2':{},'3':{}},remaining=['4']))))
+        self.service.review_continuation.return_value=review
+        self.service.continue_recovery.return_value=dict(status='RECOVERED',result=dict(status='RECOVERED',slots={},blockers=[],live=None))
+        page.set_result(dict(status='RECOVERY REQUIRED',slots={},live=None,blockers=[],continuation_ready=True,continuation_remaining=['4']))
+        from usb_array_manager.services.array_recovery import RecoveryConfirmation
+        with patch('usb_array_manager.ui.array_recovery.RecoveryDialog') as dialog:
+            dialog.return_value.exec.return_value=QDialog.DialogCode.Accepted
+            dialog.return_value.confirmation.return_value=RecoveryConfirmation(review,review.phrase)
+            page.continue_button.click()
+            self.fixture.finish()
+        self.service.review_continuation.assert_called_once()
+        self.service.continue_recovery.assert_called_once()
         self.service.recover.assert_not_called()
 
     def switch_tabs_rapidly(self, count=20):

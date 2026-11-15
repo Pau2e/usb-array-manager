@@ -10,6 +10,13 @@ Detached original members require a separate reviewed, typed human confirmation.
 Recovery never creates or replaces an array, formats, repairs or deletes files.
 Interrupted operations remain blocked for human evidence reconciliation.
 
+If Windows stops the first recovery before the last member because of its exact
+suspended mirror job, inspection can offer **Review continuing verified partial
+recovery…**. This preserves the verified prefix and requires a new typed
+confirmation for the one remaining original member. Unknown jobs, uncertain
+attach intents or changed evidence remain blocked. Windows may resume its own
+background synchronization; the application issues no repair command.
+
 Read-only commands: `usb-array-diagnostics recovery` and
 `usb-array-diagnostics disconnect-plan`. Safe disconnect is **preparation only**:
 no live detach/eject command is enabled. The array must remain connected until

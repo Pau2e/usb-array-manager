@@ -108,6 +108,8 @@ class MutationJournal:
         resolved.update(resolved_revisions(operations, log_marker=marker))
         from usb_array_manager.services.deployment_finalization import resolved_finalizations
         resolved.update(resolved_finalizations(operations, log_marker=marker))
+        from usb_array_manager.services.recovery_continuation import resolved_recovery_continuations
+        resolved.update(resolved_recovery_continuations(operations))
         # Earlier MUTATING records retained their PRECHECK text. Present the
         # durable intent to diagnostics without rewriting historical evidence.
         for identifier, record in operations.items():
@@ -129,6 +131,12 @@ class MutationJournal:
             if not any(r["operation_id"] == record["operation_id"] for r in pending):
                 pending.append(dict(record, evidence_error="Source recovery intent requires review of its original outcome."))
         for identifier, record in operations.items():
+            if record['operation_type'] == 'ArrayRecoveryService.continue_recovery' and record['status'] == 'SUCCEEDED':
+                outcome = record['postcondition']
+                source = outcome.get('continued_from') if isinstance(outcome, dict) else None
+                source_id = source.get('operation_id') if isinstance(source, dict) else None
+                if resolved.get(source_id) != identifier:
+                    pending.append(dict(record, evidence_error='Recovery continuation history is missing or untrusted.'))
             if record.get("operation_type") not in {"StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.finalize_deployment"} or record["status"] != "SUCCEEDED":
                 continue
             result = record.get("postcondition")
@@ -310,6 +318,7 @@ def controlled_mutation(function):
         if deployment_path.exists() and function.__qualname__ not in {
             "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members", "StorageDeploymentService.resume_attachments", "StorageDeploymentService.recover_logs", "StorageDeploymentService.finalize_deployment",
             "ArrayRecoveryService.recover",
+            "ArrayRecoveryService.continue_recovery",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."

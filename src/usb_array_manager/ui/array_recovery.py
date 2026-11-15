@@ -13,6 +13,10 @@ class RecoveryDialog(DeploymentDialog):
         self.setWindowTitle('Authorize existing-array reattachment')
         self.acknowledge.setText('I authorize attaching only the proven existing detached VHDXs. The existing array and data are retained.')
         self.execute.setText('Reattach existing members')
+        if review.payload.get('continuation'):
+            self.setWindowTitle('Authorize verified partial recovery continuation')
+            self.acknowledge.setText('I authorize only the remaining original members. Windows may resume its existing background synchronization; no repair command is issued.')
+            self.execute.setText('Attach remaining original members')
 
     def confirmation(self):
         if not self.acknowledge.isChecked():
@@ -26,6 +30,7 @@ class RecoveryPage(QWidget):
     inspect_requested = Signal()
     review_requested = Signal()
     disconnect_requested = Signal()
+    continue_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -39,20 +44,26 @@ class RecoveryPage(QWidget):
         self.inspect_button = QPushButton('Inspect existing array (read-only)')
         self.review_button = QPushButton('Review reattaching exact existing members…')
         self.disconnect_button = QPushButton('Prepare safe disconnect (read-only; no detach)')
+        self.continue_button = QPushButton('Review continuing verified partial recovery…')
         for button, signal in ((self.inspect_button, self.inspect_requested), (self.review_button, self.review_requested),
                                (self.disconnect_button, self.disconnect_requested)):
             button.clicked.connect(signal.emit)
             layout.addWidget(button)
+        self.continue_button.clicked.connect(self.continue_requested.emit)
+        layout.addWidget(self.continue_button)
         self.ready = False
+        self.continuation_ready = False
         self.set_busy(False)
 
     def set_busy(self, busy):
         self.inspect_button.setEnabled(not busy)
         self.disconnect_button.setEnabled(not busy)
         self.review_button.setEnabled(not busy and self.ready)
+        self.continue_button.setEnabled(not busy and self.continuation_ready)
 
     def set_result(self, result):
         self.ready = result.get('status') == 'READY TO REATTACH' and not result.get('blockers')
+        self.continuation_ready = result.get('continuation_ready') is True
         lines = ['Last inspection: ' + result.get('status', 'RECOVERY REQUIRED')]
         if 'disconnect' in result:
             lines.insert(0, 'DISCONNECT PREPARATION ONLY — keep all USB members connected. No detach performed.')
@@ -69,6 +80,8 @@ class RecoveryPage(QWidget):
                      'Next action: no attachment needed.' if result.get('status') == 'RECOVERED' else
                      'Next action: review blockers; no mutation is authorized.')
         lines.extend(result.get('blockers', []))
+        if self.continuation_ready:
+            lines.append('Verified prefix available. Review continuation for ONLY Slot(s) ' + ', '.join(result['continuation_remaining']))
         self.summary.setText('\n'.join(lines))
         self.details.setPlainText(json.dumps(result, indent=2, sort_keys=True))
         self.set_busy(False)
