@@ -5,6 +5,7 @@ from unittest.mock import patch
 from PySide6.QtWidgets import QDialog
 
 import test_production_ui as production_ui
+import test_deployment_revision as revision
 from test_deployment_continuation import stop_after_verified_pool
 from test_storage_deployment import FakeDeploymentRunner
 from usb_array_manager.services.storage_deployment import DeploymentConfirmation, StorageDeploymentService
@@ -38,6 +39,73 @@ class DeploymentUiTests(unittest.TestCase):
             time.sleep(0.001)
         self.fixture.app.processEvents()
         self.assertFalse(self.window._storage_job_active())
+
+    def prepare_failed_size_revision(self):
+        fixture = revision.RevisedMirrorTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        domain = fixture.fixture.fixture.domain
+        self.service, self.runner = fixture.service, fixture.runner
+        self.window._slot_store = domain.slots
+        self.window._preparation_service = domain.preparation
+        self.window._production_service = domain.service
+        self.window._vhdx_backend = domain.backend
+        self.window._raid_backends[domain.backend.name] = domain.backend
+        self.window._saved_raid10_plan = domain.plan
+        self.window._deployment_service = self.service
+        self.window._show_devices(domain.devices)
+        return fixture
+
+    def test_revised_size_dialog_requires_new_phrase_and_cancel_does_not_write(self):
+        self.prepare_failed_size_revision()
+        self.assertTrue(self.page.revision_button.isEnabled())
+        review = self.service.review_revision()
+        dialog = DeploymentDialog(review, self.window)
+        self.addCleanup(dialog.close)
+        self.assertIn("48 GiB", dialog.windowTitle())
+        dialog.acknowledge.setChecked(True)
+        dialog.phrase.setText("CONTINUE STORAGE MIRROR " + review.payload["deployment_id"][:8].upper())
+        self.assertFalse(dialog.execute.isEnabled())
+        dialog.phrase.setText(review.phrase)
+        self.assertTrue(dialog.execute.isEnabled())
+        calls = list(self.runner.mutations)
+        with patch("usb_array_manager.ui.main_window.DeploymentDialog") as confirm:
+            confirm.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            self.page.revision_button.click()
+            self.finish()
+        self.assertEqual(self.runner.mutations, calls)
+
+    def test_revised_gui_uses_same_remaining_service_stages(self):
+        self.prepare_failed_size_revision()
+        calls = list(self.runner.mutations)
+        with patch("usb_array_manager.ui.main_window.DeploymentDialog") as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            def confirmation():
+                review = dialog.call_args.args[0]
+                return DeploymentConfirmation(review, review.phrase)
+            dialog.return_value.confirmation.side_effect = confirmation
+            self.page.revision_button.click()
+            self.window._review_deployment_revision()
+            self.finish()
+        self.assertIn("COMPLETE", self.page.summary.text())
+        self.assertEqual(self.runner.mutations[len(calls):], [
+            "MIRROR_CREATED", "DISK_INITIALIZED", "PARTITION_CREATED", "FORMAT_COMPLETED", "IO_VERIFIED"])
+        self.assertEqual(self.service.store.load()["deployment"]["authorized"]["size"], 48 * 1024**3)
+        self.assertFalse(self.page.revision_button.isEnabled())
+
+    def test_missing_pool_blocks_revision_across_record_only_refresh(self):
+        self.prepare_failed_size_revision()
+        record = self.service.store.load()["deployment"]
+        calls = list(self.runner.mutations)
+        self.window._deployment_completed("inspect", dict(
+            status="RECOVERY REQUIRED", recorded=record, live=dict(pool_candidates=[]), blockers=["Pool not discovered"]))
+        self.window._set_storage_controls_busy(False)
+        self.assertFalse(self.page.revision_button.isEnabled())
+        self.window._refresh_host_preparation()
+        self.assertFalse(self.page.revision_button.isEnabled())
+        self.assertTrue(self.page.inspect_button.isEnabled())
+        self.assertIn("not discovered", self.page.revision_button.toolTip())
+        self.assertEqual(self.runner.mutations, calls)
 
     def test_confirmation_requires_acknowledgement_and_plan_specific_phrase(self):
         review = self.service.review()

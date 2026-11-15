@@ -89,6 +89,7 @@ class MutationJournal:
     def summary(self):
         operations = self.load()["operations"]
         resolved = resolved_continuations(operations)
+        resolved.update(resolved_revisions(operations))
         # Earlier MUTATING records retained their PRECHECK text. Present the
         # durable intent to diagnostics without rewriting historical evidence.
         for identifier, record in operations.items():
@@ -106,10 +107,10 @@ class MutationJournal:
             if r["status"] not in TERMINAL and identifier not in resolved
         ]
         for identifier, record in operations.items():
-            if record.get("operation_type") != "StorageDeploymentService.continue_deployment" or record["status"] != "SUCCEEDED":
+            if record.get("operation_type") not in {"StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment"} or record["status"] != "SUCCEEDED":
                 continue
             result = record.get("postcondition")
-            source = result.get("continued_from") if isinstance(result, dict) else None
+            source = (result.get("revised_from") or result.get("continued_from")) if isinstance(result, dict) else None
             source_id = source.get("operation_id") if isinstance(source, dict) else None
             if resolved.get(source_id) != identifier:
                 pending.append(dict(record, evidence_error="Continuation source receipt is missing or untrusted."))
@@ -160,6 +161,40 @@ def resolved_continuations(operations):
             valid = False
         if valid:
             resolved[source["operation_id"]] = identifier
+    return resolved
+
+
+def resolved_revisions(operations):
+    from usb_array_manager.services.production_vhdx import digest
+    from usb_array_manager.services.storage_deployment import StorageDeploymentService, DeploymentReview, verify_observation
+
+    resolved = {}
+    for identifier, record in operations.items():
+        if record["operation_type"] != "StorageDeploymentService.revise_deployment" or record["status"] != "SUCCEEDED":
+            continue
+        try:
+            result = record["postcondition"]
+            source = StorageDeploymentService.revision_source(result["previous_deployment"], operations)
+            binding = result["authorized"]["revision"]
+            auth = json.loads(record["authorized_identity_snapshot"]["review"]["payload_json"])
+            verify_observation(auth, result, result["observed"], "FINAL_VERIFIED")
+            verify_observation(auth, result, record["steps"][-1]["result"]["postcondition"], "IO_VERIFIED")
+            valid = (
+                result["status"] == "COMPLETE" and result["stage"] == "FINAL_VERIFIED"
+                and result["io_verified"] is True and result["operation_id"] == identifier
+                and auth == result["authorized"] and auth["size"] == 48 * 1024**3
+                and record["authorized_identity_snapshot"]["phrase"] == DeploymentReview(json.dumps(auth)).phrase
+                and all(binding.get(k) == v for k, v in source.items())
+                and result["revised_from"] == {k: source[k] for k in ("operation_id", "receipt_digest", "deployment_digest", "ancestors")}
+                and [s["command"] for s in record["steps"]] == [
+                    "MIRROR_CREATED", "DISK_INITIALIZED", "PARTITION_CREATED", "FORMAT_COMPLETED", "IO_VERIFIED"]
+                and all(s["result"]["status"] == "VERIFIED" and s["final_identity_proof"]["authorized"] == auth for s in record["steps"])
+            )
+        except (KeyError, TypeError, ValueError, RuntimeError, AttributeError):
+            valid = False
+        if valid:
+            for entry in [source] + source["ancestors"]:
+                resolved[entry["operation_id"]] = identifier
     return resolved
 
 
@@ -245,7 +280,7 @@ def controlled_mutation(function):
         slot = getattr(getattr(authorization, "target", None), "slot", None)
         deployment_path = preparation.store.path.parent / "storage_deployment.json"
         if deployment_path.exists() and function.__qualname__ not in {
-            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment",
+            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."

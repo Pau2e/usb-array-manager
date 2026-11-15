@@ -28,6 +28,13 @@ active worker. Host inventory and saved production creation records remain
 visible; live pooled ownership/readiness is checked in the deployment workflow.
 Use **Open Storage Spaces deployment** from any backend workflow page.
 
+After the specifically recorded failed mirror-size request, **Review revised
+48 GiB mirror plan…** offers a new read-only review and distinct typed confirmation.
+It requires the same boot, exact owned files/attachments, the existing four-member
+pool with no mirror, no storage jobs and current provider capacity. It never
+reattaches missing members or recreates a missing pool. If inspection cannot find
+the pool, revision remains locked until separately authorized attachment recovery.
+
 ## Version 0.8.3 — Controlled write foundation
 
 Host preparation and production VHDX workflows retain their typed human

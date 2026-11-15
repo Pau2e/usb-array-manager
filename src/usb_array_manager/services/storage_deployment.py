@@ -42,12 +42,14 @@ class DeploymentReview:
 
     @property
     def phrase(self):
+        if self.payload.get("revision"):
+            return "REVISE STORAGE MIRROR " + self.payload["deployment_id"][:8].upper() + " TO 48 GIB"
         action = "CONTINUE" if self.payload.get("continuation") else "DEPLOY"
         return action + " STORAGE MIRROR " + self.payload["deployment_id"][:8].upper()
 
     def describe(self):
         p = self.payload
-        continuation = p.get("continuation")
+        continuation = p.get("continuation") or p.get("revision")
         lines = [
             ("Continue from the verified existing pool " + continuation["pool_id"]
              if continuation else "Create a NEW Storage Spaces two-way mirror and format its new volume NTFS."),
@@ -59,6 +61,8 @@ class DeploymentReview:
             "A new disposable 64 KiB file will verify NTFS read/write and be deleted on close.",
             "Partial results and persistent attachments are retained for recovery review.",
         ]
+        if p.get("revision"):
+            lines.insert(1, "REVISED SIZE: " + gib(p["revision"]["previous_size"]) + " → " + gib(p["size"]))
         for slot, m in sorted(p["members"].items()):
             lines += [
                 f"Slot {slot}: host serial {m['host_key']['serial']}",
@@ -79,6 +83,9 @@ class DeploymentReview:
                 "Remaining stages: mirror, GPT initialization, new partition, NTFS format and read/write verification.",
                 "Historical operation: " + continuation["operation_id"],
             ]
+        if p.get("revision"):
+            lines += ["The previous mirror command failed. This review proves no mirror and no active storage jobs; history is retained.",
+                      "This is a new authorization; prior confirmation does not authorize the revised size."]
         return "\n".join(lines)
 
 
@@ -251,10 +258,10 @@ class StorageDeploymentService:
     def _pending(self, allowed=None):
         pending = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").summary()["pending"]
         current = operation_metadata()["operation_id"]
+        sources = ([allowed] + allowed.get("ancestors", [])) if allowed else []
         if any(
             p["operation_id"] != current and not (
-                allowed and p["operation_id"] == allowed["operation_id"]
-                and digest(p) == allowed["receipt_digest"]
+                any(p["operation_id"] == source["operation_id"] and digest(p) == source["receipt_digest"] for source in sources)
             )
             for p in pending
         ):
@@ -356,20 +363,24 @@ class StorageDeploymentService:
 
     def _continuation_source(self, data):
         d = data["deployment"]
+        journal = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").load()
+        return self._pool_source(d, journal["operations"])
+
+    @staticmethod
+    def _pool_source(d, operations, *, failed_continuation=None):
         if not d or (
             d["status"] != "RECOVERY REQUIRED" or d["stage"] != "POOL_CREATED"
             or d["pending_stage"] is not None
             or set(d["identities"]) != {"pool_id"}
         ):
             raise DeploymentError("Continuation requires a verified pool with no later pending command.")
-        self._validate_plan(d["authorized"])
-        journal = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").load()
+        StorageDeploymentService._validate_plan(d["authorized"])
         if any(
             r.get("operation_type") == "StorageDeploymentService.continue_deployment" and r["steps"]
-            for r in journal["operations"].values()
+            and r["operation_id"] != failed_continuation for r in operations.values()
         ):
             raise DeploymentError("A continuation command already exists. Review the latest deployment evidence.")
-        receipt = journal["operations"].get(d["operation_id"])
+        receipt = operations.get(d["operation_id"])
         try:
             expected = ["ATTACH_SLOT_1", "ATTACH_SLOT_2", "ATTACH_SLOT_3", "ATTACH_SLOT_4", "POOL_CREATED"]
             valid = (
@@ -392,6 +403,105 @@ class StorageDeploymentService:
         verify_collection(list(d["member_proof"].values()), d["authorized"]["members"])
         return dict(operation_id=d["operation_id"], receipt_digest=digest(receipt),
                     deployment_digest=digest(d), pool_id=d["identities"]["pool_id"])
+
+    @staticmethod
+    def revision_source(d, operations):
+        """Prove the exact failed synchronous mirror request and its pool ancestry."""
+        try:
+            receipt = operations[d["operation_id"]]
+            previous = d["previous_deployment"]
+            root = StorageDeploymentService._pool_source(previous, operations, failed_continuation=d["operation_id"])
+            auth = d["authorized"]
+            binding = auth["continuation"]
+            base = dict(auth)
+            base.pop("continuation")
+            expected = dict(previous["authorized"], fingerprints=auth["fingerprints"],
+                            reviewed_at=auth["reviewed_at"], image_identity_kind=VHDX_IMAGE_ID_KIND)
+            valid = (
+                d["status"] == "RECOVERY REQUIRED" and d["stage"] == "POOL_CREATED"
+                and d["pending_stage"] == "MIRROR_CREATED" and not d.get("revised_from")
+                and d["identities"] == previous["identities"]
+                and d["member_proof"] == previous["member_proof"] and base == expected
+                and receipt["status"] == "NEEDS_REVIEW"
+                and receipt["operation_type"] == "StorageDeploymentService.continue_deployment"
+                and receipt["session_id"] == d["session_id"] and receipt.get("ended_at")
+                and receipt["exception"] == d["exception"]
+                and d["exception"].startswith("Windows storage mutation failed: New-VirtualDisk : Not Supported")
+                and json.loads(receipt["authorized_identity_snapshot"]["review"]["payload_json"]) == auth
+                and receipt["authorized_identity_snapshot"]["phrase"] == DeploymentReview(json.dumps(auth)).phrase
+                and [s["command"] for s in receipt["steps"]] == ["MIRROR_CREATED"]
+                and receipt["steps"][0]["result"] is None
+                and receipt["steps"][0]["final_identity_proof"] == dict(
+                    authorized=auth, identities=d["identities"], member_proof=d["member_proof"])
+                and digest(receipt["recovery_evidence"]["deployment"]) == digest(d)
+                and all(binding[k] == v and d["continued_from"].get(k) == v for k, v in root.items()
+                        if k in {"operation_id", "receipt_digest", "deployment_digest"})
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            valid = False
+        if not valid:
+            raise DeploymentError("Revised-size review requires the exact recorded failed mirror command and unchanged pool history.")
+        return dict(operation_id=d["operation_id"], receipt_digest=digest(receipt), deployment_digest=digest(d),
+                    pool_id=d["identities"]["pool_id"], ancestors=[root], previous_size=auth["size"])
+
+    def _revision_source(self, data):
+        operations = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").load()["operations"]
+        if any(r["operation_type"] == "StorageDeploymentService.revise_deployment" and r["steps"] for r in operations.values()):
+            raise DeploymentError("A revised deployment command already exists; reconcile its latest evidence first.")
+        return self.revision_source(data["deployment"], operations)
+
+    @logged_operation
+    def review_revision(self, log=lambda _: None):
+        log = logged_callback("Revised mirror review", log)
+        with self.preparation.store.exclusive():
+            data = self.store.load()
+            source = self._revision_source(data)
+            d = data["deployment"]
+            plan = dict(d["authorized"])
+            plan.pop("continuation")
+            plan.update(size=48 * GIB, fingerprints=self._fingerprints(), reviewed_at=now())
+            if plan["size"] >= source["previous_size"]:
+                raise DeploymentError("Revision must reduce the previously authorized size.")
+            runner = self.runner_factory()
+            try:
+                self._revalidate(plan, runner, allowed=source)
+                runner.prove_images(plan["members"], d["member_proof"])
+                if runner.no_storage_jobs() is not True:
+                    raise DeploymentError("Active or unknown storage jobs block revised deployment.")
+                observed = runner.snapshot(plan, d)
+                verify_observation(plan, d, observed, "POOL_CREATED")
+                if observed.get("mirror_capacity") is None:
+                    raise DeploymentError("Current provider capacity evidence is required for the revised size.")
+                verify_mirror_capacity(plan, observed)
+                source.update(boot_time=self._continuation_boot(runner, d), state_revision=data["_state_revision"],
+                              observed_digest=self._pool_observation_digest(observed))
+                plan["revision"] = source
+                log("48 GiB plan reviewed against the exact existing pool, four owned members and no storage jobs. New typed confirmation required.")
+                return DeploymentReview(json.dumps(plan, sort_keys=True))
+            finally:
+                runner.close()
+
+    def _validate_revision(self, plan, data, runner):
+        source = self._revision_source(data)
+        binding = plan.get("revision")
+        if not isinstance(binding, dict) or any(binding.get(k) != v for k, v in source.items()):
+            raise DeploymentError("Revised source evidence changed after review.")
+        if binding.get("state_revision") != data["_state_revision"] or plan["size"] != 48 * GIB:
+            raise DeploymentError("Revised size or persistent revision changed after review.")
+        expected = dict(data["deployment"]["authorized"])
+        expected.pop("continuation")
+        expected.update(size=48 * GIB, fingerprints=self._fingerprints(), reviewed_at=plan["reviewed_at"])
+        reviewed = dict(plan)
+        reviewed.pop("revision")
+        if reviewed != expected or self._continuation_boot(runner, data["deployment"]) != binding.get("boot_time"):
+            raise DeploymentError("Revised plan or Windows boot changed after review.")
+        self._revalidate(plan, runner, allowed=binding)
+        runner.prove_images(plan["members"], data["deployment"]["member_proof"])
+        observed = runner.snapshot(plan, data["deployment"])
+        verify_observation(plan, data["deployment"], observed, "POOL_CREATED")
+        verify_mirror_capacity(plan, observed)
+        if self._pool_observation_digest(observed) != binding.get("observed_digest"):
+            raise DeploymentError("Revised live pool/capacity evidence changed after confirmation.")
 
     @staticmethod
     def _pool_observation_digest(observed):
@@ -465,8 +575,17 @@ class StorageDeploymentService:
     @logged_operation
     @controlled_mutation
     def continue_deployment(self, confirmation, log=lambda _: None):
-        log = logged_callback("Storage deployment continuation", log)
-        if not isinstance(confirmation, DeploymentConfirmation) or not confirmation.review.payload.get("continuation"):
+        return self._continue_existing(confirmation, log)
+
+    @logged_operation
+    @controlled_mutation
+    def revise_deployment(self, confirmation, log=lambda _: None):
+        return self._continue_existing(confirmation, log, revised=True)
+
+    def _continue_existing(self, confirmation, log, *, revised=False):
+        log = logged_callback("Revised 48 GiB deployment" if revised else "Storage deployment continuation", log)
+        key = "revision" if revised else "continuation"
+        if not isinstance(confirmation, DeploymentConfirmation) or not confirmation.review.payload.get(key):
             raise DeploymentError("A fresh typed continuation confirmation is required.")
         confirmation.check()
         plan = confirmation.review.payload
@@ -475,16 +594,21 @@ class StorageDeploymentService:
             runner = self.runner_factory()
             started = False
             try:
-                self._validate_continuation(plan, data, runner)
+                (self._validate_revision if revised else self._validate_continuation)(plan, data, runner)
                 previous = json.loads(json.dumps(data["deployment"]))
-                source = plan["continuation"]
+                source = plan[key]
                 d = json.loads(json.dumps(previous))
                 d.update(operation_metadata(), authorized=plan, previous_deployment=previous,
-                         continued_from={k: source[k] for k in ("operation_id", "receipt_digest", "deployment_digest")},
                          started_at=now(), status="DEPLOYMENT INCOMPLETE",
-                         exception=None, traceback=None)
+                         pending_stage=None, exception=None, traceback=None)
+                d["revised_from" if revised else "continued_from"] = {
+                    k: source[k] for k in ("operation_id", "receipt_digest", "deployment_digest")
+                }
+                if revised:
+                    d["revised_from"]["ancestors"] = source["ancestors"]
                 data["deployment"] = d
-                self._save(data, "Typed continuation accepted for the proven existing pool.", log)
+                self._save(data, "Typed 48 GiB revision accepted; historical failed operations retained."
+                           if revised else "Typed continuation accepted for the proven existing pool.", log)
                 started = True
                 return self._run_remaining(data, runner, plan, log, allowed=source)
             except BaseException as error:
@@ -502,8 +626,11 @@ class StorageDeploymentService:
 
     def _revalidate(self, plan, runner, *, creating=False, allowed=None):
         self._pending(allowed)
-        if plan.get("continuation") and runner.boot_time() != plan["continuation"]["boot_time"]:
+        binding = plan.get("revision") or plan.get("continuation")
+        if binding and runner.boot_time() != binding["boot_time"]:
             raise DeploymentError("Windows boot changed after continuation review.")
+        if plan.get("revision") and runner.no_storage_jobs() is not True:
+            raise DeploymentError("Active or unknown storage jobs block revised deployment.")
         if self._fingerprints() != plan["fingerprints"]:
             raise DeploymentError("Authorized persistent state changed after confirmation.")
         review = self._hosts(runner, creating=creating)
@@ -656,7 +783,10 @@ class StorageDeploymentService:
             finally:
                 runner.close()
             blockers = ["Deployment has no proven successful terminal state. Candidate observations require human ownership review."]
+            found = False
             for candidate in live.get("pool_candidates", []):
+                if token(candidate.get("id")) == token(d["identities"].get("pool_id")):
+                    found = True
                 capacity = candidate.get("mirror_capacity") or {}
                 if token(candidate.get("id")) == token(d["identities"].get("pool_id")) and capacity.get("supported") is False:
                     blockers.append(
@@ -665,6 +795,8 @@ class StorageDeploymentService:
                         + "; increment " + gib(capacity.get("divisor"))
                         + ". Revised size needs a new human-authorized plan. " + str(capacity.get("query_error", ""))
                     )
+            if "pool_candidates" in live and not found:
+                blockers.append("The recorded pool is not currently discovered. Restore and revalidate the original VHDX attachments before any revised mirror plan; do not recreate the pool.")
             return dict(status="RECOVERY REQUIRED", recorded=d, live=live, blockers=blockers)
         journal = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").summary()
         receipt = journal["operations"].get(d["operation_id"])

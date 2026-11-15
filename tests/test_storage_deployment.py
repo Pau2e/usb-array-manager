@@ -404,3 +404,13 @@ class StorageDeploymentTests(unittest.TestCase):
         self.assertEqual(result["recorded"]["pending_stage"], "MIRROR_CREATED")
         self.assertEqual(self.service.store.path.read_bytes(), state)
         self.assertEqual(self.runner.mutations, calls)
+
+    def test_missing_pool_inspection_explains_attachment_block_without_replay(self):
+        self.runner.fault = "MIRROR_CREATED"
+        with self.assertRaises(RuntimeError):
+            self.service.deploy(self.confirmation())
+        calls = list(self.runner.mutations)
+        self.runner.recovery_snapshot = lambda plan, data: dict(pool_candidates=[], automatic_replay_allowed=False)
+        result = self.service.inspect()
+        self.assertTrue(any("not currently discovered" in reason for reason in result["blockers"]))
+        self.assertEqual(self.runner.mutations, calls)

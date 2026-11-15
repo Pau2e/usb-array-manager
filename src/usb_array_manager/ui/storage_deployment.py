@@ -15,8 +15,11 @@ class DeploymentDialog(QDialog):
     def __init__(self, review, parent=None):
         super().__init__(parent)
         self.review = review
-        continuing = bool(review.payload.get("continuation"))
+        revised = bool(review.payload.get("revision"))
+        continuing = bool(review.payload.get("continuation") or revised)
         self.setWindowTitle("Authorize existing pool continuation" if continuing else "Authorize Storage Spaces deployment")
+        if revised:
+            self.setWindowTitle("Authorize revised 48 GiB mirror plan")
         self.resize(800, 650)
         layout = QVBoxLayout(self)
         description = QPlainTextEdit(review.describe())
@@ -27,6 +30,8 @@ class DeploymentDialog(QDialog):
             if continuing else "I authorize the listed four members, new pool, mirror, partition and NTFS format."
         )
         layout.addWidget(self.acknowledge)
+        if revised:
+            self.acknowledge.setText("I authorize the revised 48 GiB size, verified existing pool, new mirror, partition and NTFS format.")
         layout.addWidget(QLabel("Type exactly " + review.phrase))
         self.phrase = QLineEdit()
         layout.addWidget(self.phrase)
@@ -59,6 +64,7 @@ class DeploymentPage(QWidget):
     review_requested = Signal()
     inspect_requested = Signal()
     continue_requested = Signal()
+    revision_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -81,29 +87,50 @@ class DeploymentPage(QWidget):
         self.review_button = QPushButton("Review exact four-member deployment plan…")
         self.inspect_button = QPushButton("Inspect deployment state (read-only)")
         self.continue_button = QPushButton("Review continuation from verified existing pool…")
+        self.revision_button = QPushButton("Review revised 48 GiB mirror plan…")
         self.review_button.clicked.connect(self.review_requested.emit)
         self.inspect_button.clicked.connect(self.inspect_requested.emit)
         self.continue_button.clicked.connect(self.continue_requested.emit)
+        self.revision_button.clicked.connect(self.revision_requested.emit)
         layout.addWidget(self.review_button)
         layout.addWidget(self.inspect_button)
         layout.addWidget(self.continue_button)
+        layout.addWidget(self.revision_button)
         self.progress = QLabel("No deployment operation started.")
         self.progress.setWordWrap(True)
         layout.addWidget(self.progress)
         self.recorded = False
         self.continuable = False
         self.continuation_blocker = ""
+        self.revisionable = False
+        self.pool_missing = False
         self.continue_button.setEnabled(False)
+        self.revision_button.setEnabled(False)
 
     def set_busy(self, busy):
         self.review_button.setEnabled(not busy and not self.recorded)
         self.inspect_button.setEnabled(not busy)
-        self.continue_button.setEnabled(not busy and self.continuable and not self.continuation_blocker)
-        self.continue_button.setToolTip(self.continuation_blocker)
+        blocker = ("Recorded pool not discovered. Restore and revalidate the original attachments first."
+                   if self.pool_missing else self.continuation_blocker)
+        self.continue_button.setEnabled(not busy and self.continuable and not blocker)
+        self.continue_button.setToolTip(blocker)
+        self.revision_button.setEnabled(not busy and self.revisionable and not blocker)
+        self.revision_button.setToolTip(blocker)
 
     def set_result(self, result):
         recorded = result.get("recorded")
+        live = result.get("live")
+        if isinstance(live, dict) and isinstance(live.get("pool_candidates"), list) and recorded:
+            expected = str(recorded.get("identities", {}).get("pool_id", "")).casefold()
+            self.pool_missing = not any(str(p.get("id", "")).casefold() == expected for p in live["pool_candidates"])
+        elif isinstance(live, dict) and live.get("pool") and result["status"] == "COMPLETE":
+            self.pool_missing = False
         self.recorded = recorded is not None
+        self.revisionable = bool(
+            recorded and recorded.get("status") == "RECOVERY REQUIRED"
+            and recorded.get("stage") == "POOL_CREATED" and recorded.get("pending_stage") == "MIRROR_CREATED"
+            and recorded.get("continued_from") and not recorded.get("revised_from")
+        )
         self.continuable = bool(
             recorded and recorded.get("status") == "RECOVERY REQUIRED"
             and recorded.get("stage") == "POOL_CREATED"

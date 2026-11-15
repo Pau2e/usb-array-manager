@@ -109,6 +109,28 @@ Capacity-gate verification passed all 958 tests (277/426/255 isolated groups),
 of a revised 48 GiB plan for a new GUI confirmation; implementation of that
 explicit recovery/review flow follows this capacity checkpoint.
 
+The revised 48 GiB GUI review is implemented. It validates the original pool
+receipt plus the exact rejected continuation receipt, binds their hashes and
+current state revision, proves four source members and the existing empty pool,
+requires no storage jobs and current provider bounds, then requires a distinct
+REVISE confirmation. It reuses the five remaining production deployment stages.
+Only a durable verified terminal receipt resolves both unchanged historical
+operations; missing/tampered history, interrupted receipt or replay stays blocked.
+
+During development the user reported a power surge. Administrator GUI inspection
+then returned pool_candidates=[]; non-elevated Windows inspection also no longer
+saw the four attached virtual members. All four source VHDX paths still exist,
+host Volume GUIDs are unchanged, NTFS DirtyBitSet=False on all four, and Windows
+has not rebooted. Those observations do not prove VHDX integrity. Full native
+image inspection from the agent process was denied by Windows elevation rules.
+The user explicitly chose to retain the 48 GiB plan and stop before reattachment.
+No reattachment, pool recreation or other real storage mutation was performed.
+The GUI retains a missing-pool lock across ordinary metadata refreshes.
+Validation passed the full 974-case suite (264/299/411 isolated groups), plus
+two final missing-pool service/UI regressions after the power-event finding.
+Static checks, compilation and the rendered confirmation dialog passed.
+The live deployment document and failed operation receipt hashes are unchanged.
+
 ### v0.8.3 checkpoint
 
 Existing human-confirmed host and production services now persist operation

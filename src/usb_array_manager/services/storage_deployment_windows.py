@@ -335,6 +335,12 @@ class WindowsDeploymentRunner(WindowsProductionRunner):
             "ConvertTo-Json -InputObject ($os[0].LastBootUpTime.ToUniversalTime().ToString('o')) -Compress"
         )
 
+    def no_storage_jobs(self):
+        return self._query(
+            "$ErrorActionPreference='Stop'\n"
+            "ConvertTo-Json -InputObject (@(Get-StorageJob).Count -eq 0) -Compress"
+        )
+
     def _payload(self, plan, state):
         return (
             "\n$plan=ConvertFrom-Json " + ps_quote(json.dumps(plan))
