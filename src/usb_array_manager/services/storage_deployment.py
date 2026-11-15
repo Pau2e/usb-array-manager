@@ -482,6 +482,27 @@ class StorageDeploymentService:
         return (source.get("attachment") or {}).get("member_proof") or d["member_proof"]
 
     @logged_operation
+    def inspect_headers(self):
+        """Bounded byte observations only; never a replacement for native proof."""
+        from usb_array_manager.services.production_windows import image_path
+        from usb_array_manager.services.vhdx_header_diagnostics import inspect_vhdx_headers
+
+        d = self.store.load()["deployment"]
+        result = dict(status="OBSERVATIONS_ONLY", risk="READ_ONLY", ownership_proven=False,
+                      full_integrity_proven=False, storage_mutation_authorized=False, members={})
+        if d is None:
+            return result
+        members = d["authorized"]["members"]
+        if set(members) != {"1", "2", "3", "4"}:
+            raise DeploymentError("Four recorded deployment paths are required for header observations.")
+        for slot, member in sorted(members.items()):
+            if str(member["slot"]) != slot:
+                raise DeploymentError("Recorded member slot is inconsistent.")
+            path = image_path(member["path"])
+            result["members"][slot] = dict(path=str(path), headers=inspect_vhdx_headers(path))
+        return result
+
+    @logged_operation
     def review_revision(self, log=lambda _: None):
         log = logged_callback("Revised mirror review", log)
         with self.preparation.store.exclusive():

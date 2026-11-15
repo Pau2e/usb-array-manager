@@ -447,17 +447,31 @@ foreach($path in $protected){
     def _open_image(self, path, *, info_only=False):
         params = OpenParameters(2, OpenV2(info_only, info_only, Guid()))
         handle = W.HANDLE()
-        self._check(
-            self.virtual.OpenVirtualDisk(
-                C.byref(self.storage_type),
-                str(path),
-                0,
-                0,
-                C.byref(params),
-                C.byref(handle),
-            ),
-            "Open exact production VHDX",
+        error = self.virtual.OpenVirtualDisk(
+            C.byref(self.storage_type),
+            str(path),
+            0,
+            0,
+            C.byref(params),
+            C.byref(handle),
         )
+        if error == 5 and info_only:
+            from usb_array_manager.services.vhdx_header_diagnostics import inspect_vhdx_headers
+
+            # Evidence only: never retry with a writable handle. Even opening a
+            # dirty VHDX for write can replay its log before human confirmation.
+            evidence = inspect_vhdx_headers(Path(path))
+            safety_event("unexpected_device_state", precondition="native_readonly_vhdx_open",
+                         result="blocked", details=dict(path=str(path), windows_error=error, headers=evidence))
+            log_event("Read-only VHDX open blocked", json.dumps(evidence, sort_keys=True))
+            if evidence["status"] == "NONZERO_LOG_GUID":
+                raise ProductionError(
+                    "Read-only VHDX inspection blocked (Windows error 5: Access is denied). "
+                    "A validated VHDX header has a nonzero log GUID; log recovery may be required after the power event. "
+                    "Native ownership proof is unavailable. Preserve the original files for a separately authorized recovery review; "
+                    "no writable retry, repair or log replay was performed."
+                )
+        self._check(error, "Open exact production VHDX")
         return handle
 
     def _info(self, handle, version):

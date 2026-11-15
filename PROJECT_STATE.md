@@ -4,6 +4,31 @@
 
 **v0.8.4 — controlled Storage Spaces mirror deployment**
 
+Current live blocker after the power event: the updated Administrator GUI passed
+host prerequisites but OpenVirtualDisk(GetInfoOnly=True, ReadOnly=True) returned
+Windows error 5 during reattachment review, before any attach or confirmation.
+Read-only byte inspection found two checksum-valid headers on each original
+VHDX; the current sequence is 13 and LogGuid is nonzero on all four. This is a
+possible log-replay requirement, not proof of corruption, active log entries or
+recoverability. Header observations never replace native ownership proof.
+The flow remains blocked pending separately designed backup/recovery review.
+Do not retry opening the originals writable, repair or replay logs automatically.
+The new vhdx-headers read-only diagnostic captures this evidence without native
+opening or writing; generic Access denied now explains this indicator in the GUI
+and preserves structured evidence in permanent logs.
+
+Four byte-exact source backups (285,212,672 bytes total) were verified with SHA-256
+while all original files were held read-only with write/delete sharing denied.
+A separate disposable copy of Slot 1 reproduced readonly error 5, then opened
+successfully when only that disposable copy allowed backing-store writes. Its
+LogGuid became zero and the original stable VHDX ID/26 GiB size was readable;
+it was never attached. Originals, verified backups and historical receipts were
+not repaired or modified. The original four-file reattachment remains blocked.
+The observability checkpoint passed a full 1016-case run (367/394/255), followed
+by 51 focused cases covering the final shared temporary-probe path correction.
+One of those cases is new after full-suite discovery: 1017 unique cases are
+covered overall. Static checks, compilation and whitespace checks passed.
+
 The new deployment service reuses production VHDX ownership, physical identity,
 cleanup gates, revision-checked state and mutation receipts. GUI review and
 plan-specific human confirmation authorize a new pool, exact four-member

@@ -37,7 +37,7 @@ from usb_array_manager.services.windows_cim import detect_usb_storage_devices
 from usb_array_manager.ui.inventory_refresh import observe_production_files
 from usb_array_manager.services.storage_deployment import StorageDeploymentService
 
-DIAGNOSTIC_COMMANDS = ("inventory", "identity", "health", "cleanup", "backend", "state", "summary", "operations", "deployment")
+DIAGNOSTIC_COMMANDS = ("inventory", "identity", "health", "cleanup", "backend", "state", "summary", "operations", "deployment", "vhdx-headers")
 
 
 def _error(error):
@@ -88,6 +88,8 @@ class RuntimeDiagnostics:
                 return self._cleanup()
             if command == "deployment":
                 return self.deployment.inspect()
+            if command == "vhdx-headers":
+                return self.deployment.inspect_headers()
             devices = detect_usb_storage_devices()
             if command == "inventory":
                 return {"devices": [asdict(d) for d in devices], "count": len(devices), "source": "live_windows"}

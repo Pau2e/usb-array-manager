@@ -45,6 +45,15 @@ Review the 48 GiB mirror plan separately afterward. Mixed/unowned attachments,
 reboots, partial earlier recovery and identity ambiguity require further review;
 there is no automatic retry, startup attachment, pool recreation or formatting.
 
+If read-only VHDX opening returns Access denied after a power event, the native
+adapter records bounded checksum-validated header observations and explains a
+nonzero log GUID when present. It never retries with write access: opening for
+write can itself replay the VHDX log before attachment. Inspect all four recorded
+deployment paths with `py -3.12 -m usb_array_manager.diagnostics vhdx-headers`.
+This command reads only the file identifier and redundant headers; it proves
+neither ownership, active log contents nor full integrity. A dirty image requires
+separate backup/recovery review before the existing attachment flow can proceed.
+
 ## Version 0.8.3 — Controlled write foundation
 
 Host preparation and production VHDX workflows retain their typed human
