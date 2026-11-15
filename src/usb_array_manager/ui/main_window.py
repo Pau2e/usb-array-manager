@@ -396,6 +396,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.storage_deployment.inspect_requested.connect(self._inspect_storage_deployment)
         self._backend_tab.storage_deployment.continue_requested.connect(self._review_deployment_continuation)
         self._backend_tab.storage_deployment.revision_requested.connect(self._review_deployment_revision)
+        self._backend_tab.storage_deployment.finalization_requested.connect(self._review_storage_finalization)
         self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
         self._backend_tab.storage_deployment.attachment_resume_requested.connect(self._review_deployment_attachment_resume)
         self._backend_tab.storage_deployment.log_recovery_requested.connect(self._review_deployment_log_recovery)
@@ -1205,6 +1206,13 @@ class MainWindow(QMainWindow):
                     tab.storage_deployment.continuation_blocker = str(error)
                     tab.storage_deployment.set_result(dict(
                         status=status, recorded=recorded, live=None, blockers=[str(error)]))
+            if tab.storage_deployment.finalizable and not tab.storage_deployment.continuation_blocker:
+                try:
+                    self._deployment_service._finalization_source(deployment_data)
+                except Exception as error:
+                    tab.storage_deployment.continuation_blocker = str(error)
+                    tab.storage_deployment.set_result(dict(
+                        status=status, recorded=recorded, live=None, blockers=[str(error)]))
         except Exception as error:
             log_exception("Deployment presentation", "Recorded deployment evidence is unavailable; actions remain locked.", error)
             recorded = None
@@ -1256,9 +1264,15 @@ class MainWindow(QMainWindow):
         tab.production_vhdx.progress.setText(self.DEPLOYMENT_LOCK_REASON)
         tab.production_vhdx.set_busy(busy, scanning=self._inventory_blocks_actions())
         if not busy:
-            tab.storage_deployment.progress.setText(
-                f"Recorded stage {stage}. Inspect live state or review continuation; no new operation is running."
-            )
+            if tab.storage_deployment.finalizable and not tab.storage_deployment.continuation_blocker:
+                tab.storage_deployment.progress.setText(
+                    "Verified mirror recorded. Review finishing setup: GPT initialization, a new partition, "
+                    "NTFS format and read/write verification."
+                )
+            else:
+                tab.storage_deployment.progress.setText(
+                    f"Recorded stage {stage}. Inspect live state or review continuation; no new operation is running."
+                )
         tab.storage_deployment.set_busy(busy or self._inventory_blocks_actions())
 
     def _start_production_worker(self, operation, function, *, notify=True):
@@ -1349,6 +1363,10 @@ class MainWindow(QMainWindow):
         self._open_storage_deployment()
         self._start_deployment_worker("revision_review", self._deployment_service.review_revision)
 
+    def _review_storage_finalization(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("finalization_review", self._deployment_service.review_finalization)
+
     def _review_deployment_reattachment(self):
         self._open_storage_deployment()
         self._start_deployment_worker("reattach_review", self._deployment_service.review_reattachment)
@@ -1375,8 +1393,18 @@ class MainWindow(QMainWindow):
         thread.failed.connect(self._deployment_failed)
         thread.finished.connect(self._deployment_finished)
         self._set_storage_controls_busy(True)
-        self._operation_feedback.begin("Storage Spaces " + action)
-        page.progress.setText("Starting " + action + "…")
+        operation = {
+            "finalization_review": "Storage Spaces finishing setup review",
+            "finalize": "Storage Spaces finishing verified mirror setup",
+        }.get(action, "Storage Spaces " + action)
+        self._operation_feedback.begin(operation)
+        if action in {"finalization_review", "finalize"}:
+            page.progress.setText(
+                ("Reviewing" if action == "finalization_review" else "Finishing")
+                + " verified mirror setup: GPT initialization, new partition, NTFS format and read/write verification…"
+            )
+        else:
+            page.progress.setText("Starting " + action + "…")
         try:
             thread.start()
         except Exception as error:
@@ -1391,7 +1419,7 @@ class MainWindow(QMainWindow):
 
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
-        if action in {"review", "continue_review", "revision_review", "reattach_review", "attachment_resume_review", "log_recovery_review"}:
+        if action in {"review", "continue_review", "revision_review", "finalization_review", "reattach_review", "attachment_resume_review", "log_recovery_review"}:
             self._pending_deployment_review = result
             page.summary.setText(
                 "PRECHECK READY — existing pool verified; remaining stages awaiting confirmation"
@@ -1400,6 +1428,11 @@ class MainWindow(QMainWindow):
             page.details.setPlainText(result.describe())
             if action == "revision_review":
                 page.summary.setText("REVISED 48 GiB PRECHECK READY — awaiting new human confirmation")
+            if action == "finalization_review":
+                page.summary.setText(
+                    "VERIFIED MIRROR PRECHECK READY — GPT initialization, new partition, NTFS format "
+                    "and read/write verification await human confirmation"
+                )
             if action == "reattach_review":
                 page.summary.setText("ATTACHMENT-ONLY PRECHECK READY — awaiting separate human confirmation")
             if action == "attachment_resume_review":
@@ -1409,7 +1442,7 @@ class MainWindow(QMainWindow):
             self._operation_feedback.notify = False
             self._operation_feedback.result(True, "Exact plan reviewed; awaiting human confirmation.")
             return
-        if action in {"deploy", "continue", "revise"}:
+        if action in {"deploy", "continue", "revise", "finalize"}:
             result = dict(status=result["status"], recorded=result, live=result["observed"], blockers=[])
         attached = action in {"reattach", "attachment_resume"}
         logs_recovered = action == "log_recovery" and result.get("status") == "LOGS RECOVERED"
@@ -1485,14 +1518,17 @@ class MainWindow(QMainWindow):
             self._production_review_active = False
         self._set_storage_controls_busy(False)
         if confirmation is not None and not self._closing:
+            finishing = bool(review.payload.get("finalization"))
             continuing = bool(review.payload.get("continuation"))
             revised = bool(review.payload.get("revision"))
             execute = (self._deployment_service.resume_attachments if resuming_attachments else
                        self._deployment_service.recover_logs if recovering_logs else
-                       self._deployment_service.reattach_members if reattaching else self._deployment_service.revise_deployment if revised else
+                       self._deployment_service.reattach_members if reattaching else
+                       self._deployment_service.finalize_deployment if finishing else self._deployment_service.revise_deployment if revised else
                        self._deployment_service.continue_deployment if continuing else self._deployment_service.deploy)
             self._start_deployment_worker(
-                "attachment_resume" if resuming_attachments else "log_recovery" if recovering_logs else "reattach" if reattaching else "revise" if revised else "continue" if continuing else "deploy",
+                "attachment_resume" if resuming_attachments else "log_recovery" if recovering_logs else "reattach" if reattaching else
+                "finalize" if finishing else "revise" if revised else "continue" if continuing else "deploy",
                 lambda log: execute(confirmation, log)
             )
         else:

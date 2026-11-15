@@ -18,11 +18,14 @@ class DeploymentDialog(QDialog):
     def __init__(self, review, parent=None):
         super().__init__(parent)
         self.review = review
+        finishing = bool(review.payload.get("finalization"))
         revised = bool(review.payload.get("revision"))
         continuing = bool(review.payload.get("continuation") or revised)
         self.setWindowTitle("Authorize existing pool continuation" if continuing else "Authorize Storage Spaces deployment")
         if revised:
             self.setWindowTitle("Authorize revised 48 GiB mirror plan")
+        if finishing:
+            self.setWindowTitle("Authorize finishing verified mirror setup")
         self.resize(800, 650)
         layout = QVBoxLayout(self)
         description = QPlainTextEdit(review.describe())
@@ -35,11 +38,17 @@ class DeploymentDialog(QDialog):
         layout.addWidget(self.acknowledge)
         if revised:
             self.acknowledge.setText("I authorize the revised 48 GiB size, verified existing pool, new mirror, partition and NTFS format.")
+        if finishing:
+            self.acknowledge.setText(
+                "I authorize GPT initialization, a new partition and NTFS format on this exact existing mirror."
+            )
+        self.acknowledge.setChecked(False)
         layout.addWidget(QLabel("Type exactly " + review.phrase))
         self.phrase = QLineEdit()
         layout.addWidget(self.phrase)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.execute = buttons.addButton(
+            "Finish setup and format NTFS" if finishing else
             "Continue and format the new mirror" if continuing else "Deploy and format the new mirror",
             QDialogButtonBox.ButtonRole.AcceptRole,
         )
@@ -190,6 +199,7 @@ class DeploymentPage(QWidget):
     inspect_requested = Signal()
     continue_requested = Signal()
     revision_requested = Signal()
+    finalization_requested = Signal()
     reattach_requested = Signal()
     attachment_resume_requested = Signal()
     log_recovery_requested = Signal()
@@ -216,6 +226,11 @@ class DeploymentPage(QWidget):
         self.inspect_button = QPushButton("Inspect deployment state (read-only)")
         self.continue_button = QPushButton("Review continuation from verified existing pool…")
         self.revision_button = QPushButton("Review revised 48 GiB mirror plan…")
+        self.finalization_button = QPushButton("Review finishing verified mirror setup…")
+        self.finalization_button.setToolTip(
+            "Review the exact existing verified mirror before GPT initialization, a new partition, "
+            "NTFS format and read/write verification."
+        )
         self.reattach_button = QPushButton("Review reattaching the four original VHDXs…")
         self.attachment_resume_button = QPushButton("Review continuing verified partial reattachment…")
         self.attachment_resume_button.setToolTip(
@@ -231,6 +246,7 @@ class DeploymentPage(QWidget):
         self.inspect_button.clicked.connect(self.inspect_requested.emit)
         self.continue_button.clicked.connect(self.continue_requested.emit)
         self.revision_button.clicked.connect(self.revision_requested.emit)
+        self.finalization_button.clicked.connect(self.finalization_requested.emit)
         self.reattach_button.clicked.connect(self.reattach_requested.emit)
         self.attachment_resume_button.clicked.connect(self.attachment_resume_requested.emit)
         self.log_recovery_button.clicked.connect(self.log_recovery_requested.emit)
@@ -238,6 +254,7 @@ class DeploymentPage(QWidget):
         layout.addWidget(self.inspect_button)
         layout.addWidget(self.continue_button)
         layout.addWidget(self.revision_button)
+        layout.addWidget(self.finalization_button)
         layout.addWidget(self.reattach_button)
         layout.addWidget(self.attachment_resume_button)
         layout.addWidget(self.log_recovery_button)
@@ -248,9 +265,11 @@ class DeploymentPage(QWidget):
         self.continuable = False
         self.continuation_blocker = ""
         self.revisionable = False
+        self.finalizable = False
         self.pool_missing = False
         self.continue_button.setEnabled(False)
         self.revision_button.setEnabled(False)
+        self.finalization_button.setEnabled(False)
         self.reattach_button.setEnabled(False)
         self.attachment_resume_button.setEnabled(False)
         self.log_recovery_button.setEnabled(False)
@@ -264,6 +283,11 @@ class DeploymentPage(QWidget):
         self.continue_button.setToolTip(blocker)
         self.revision_button.setEnabled(not busy and self.revisionable and not blocker)
         self.revision_button.setToolTip(blocker)
+        self.finalization_button.setEnabled(not busy and self.recorded and self.finalizable and not blocker)
+        self.finalization_button.setToolTip(
+            blocker or "Review GPT initialization, a new partition, NTFS format and read/write verification "
+            "on the exact existing verified mirror."
+        )
         self.reattach_button.setEnabled(not busy and self.revisionable and self.pool_missing and not self.continuation_blocker)
         self.attachment_resume_button.setEnabled(not busy and self.recorded and self.revisionable and not self.continuation_blocker)
         self.log_recovery_button.setEnabled(not busy and self.recorded and self.revisionable and self.pool_missing and not self.continuation_blocker)
@@ -282,6 +306,12 @@ class DeploymentPage(QWidget):
             and recorded.get("stage") == "POOL_CREATED" and recorded.get("pending_stage") == "MIRROR_CREATED"
             and recorded.get("continued_from") and not recorded.get("revised_from")
         )
+        self.finalizable = bool(
+            recorded and recorded.get("status") == "RECOVERY REQUIRED"
+            and recorded.get("stage") == "MIRROR_CREATED"
+            and recorded.get("pending_stage") is None
+            and recorded.get("revised_from") and not recorded.get("finalized_from")
+        )
         self.continuable = bool(
             recorded and recorded.get("status") == "RECOVERY REQUIRED"
             and recorded.get("stage") == "POOL_CREATED"
@@ -294,5 +324,9 @@ class DeploymentPage(QWidget):
         self.summary.setText(f"{result['status']} — last verified stage {stage}" + (f"; pending {pending}" if pending else ""))
         if result["status"] == "LOGS RECOVERED":
             self.summary.setText(self.summary.text() + " — deployment remains RECOVERY REQUIRED")
+        if self.finalizable:
+            self.summary.setText(
+                self.summary.text() + " — remaining: GPT initialization, new partition, NTFS format and read/write verification"
+            )
         self.details.setPlainText(json.dumps(result, indent=2, sort_keys=True))
         self.set_busy(False)

@@ -42,6 +42,8 @@ class DeploymentReview:
 
     @property
     def phrase(self):
+        if self.payload.get("finalization"):
+            return "FINISH STORAGE MIRROR " + self.payload["deployment_id"][:8].upper()
         if self.payload.get("revision"):
             return "REVISE STORAGE MIRROR " + self.payload["deployment_id"][:8].upper() + " TO 48 GIB"
         action = "CONTINUE" if self.payload.get("continuation") else "DEPLOY"
@@ -49,9 +51,11 @@ class DeploymentReview:
 
     def describe(self):
         p = self.payload
-        continuation = p.get("continuation") or p.get("revision")
+        finalization = p.get("finalization")
+        continuation = finalization or p.get("continuation") or p.get("revision")
         lines = [
-            ("Continue from the verified existing pool " + continuation["pool_id"]
+            ("Finish the verified existing mirror " + finalization["mirror_id"]
+             if finalization else "Continue from the verified existing pool " + continuation["pool_id"]
              if continuation else "Create a NEW Storage Spaces two-way mirror and format its new volume NTFS."),
             "Requested geometry: Mirror, 2 data copies, 2 columns, Fixed provisioning.",
             "RAID10-like layout. Windows controls allocation across the four members.",
@@ -76,16 +80,20 @@ class DeploymentReview:
             ]
         lines += [
             ("Existing verified pool: " if continuation else "New pool: ") + p["pool_name"],
-            f"New mirror: {p['mirror_name']}",
+            ("Existing verified mirror: " if finalization else "New mirror: ") + p["mirror_name"],
         ]
         if continuation:
             lines += [
-                "Remaining stages: mirror, GPT initialization, new partition, NTFS format and read/write verification.",
+                ("Remaining stages: GPT initialization, new partition, NTFS format and read/write verification."
+                 if finalization else "Remaining stages: mirror, GPT initialization, new partition, NTFS format and read/write verification."),
                 "Historical operation: " + continuation["operation_id"],
             ]
         if p.get("revision"):
             lines += ["The previous mirror command failed. This review proves no mirror and no active storage jobs; history is retained.",
                       "This is a new authorization; prior confirmation does not authorize the revised size."]
+        if finalization:
+            lines += ["The exact 48 GiB Mirror / 2 copies / 2 columns / Fixed geometry and empty RAW disk are verified again before writing.",
+                      "This authorization finishes only this existing mirror; pool and mirror creation are excluded."]
         return "\n".join(lines)
 
 
@@ -515,6 +523,21 @@ class StorageDeploymentService:
         from usb_array_manager.services.deployment_attachment_resume import AttachmentResume
         return AttachmentResume(self).execute(confirmation, logged_callback("Partial attachment continuation", log))
 
+    def _finalization_source(self, data):
+        from usb_array_manager.services.deployment_finalization import MirrorFinalization
+        return MirrorFinalization(self).source(data)
+
+    @logged_operation
+    def review_finalization(self, log=lambda _: None):
+        from usb_array_manager.services.deployment_finalization import MirrorFinalization
+        return MirrorFinalization(self).review(logged_callback("Existing mirror finishing review", log))
+
+    @logged_operation
+    @controlled_mutation
+    def finalize_deployment(self, confirmation, log=lambda _: None):
+        from usb_array_manager.services.deployment_finalization import MirrorFinalization
+        return MirrorFinalization(self).execute(confirmation, logged_callback("Existing mirror finishing", log))
+
     @staticmethod
     def _current_proof(d, source):
         return (source.get("attachment") or {}).get("member_proof") or d["member_proof"]
@@ -602,6 +625,8 @@ class StorageDeploymentService:
         value = json.loads(json.dumps(observed))
         for key in ("member_ids", "virtual_ids"):
             value["pool"][key] = sorted(map(token, value["pool"][key]))
+        if value.get("mirror"):
+            value["mirror"]["member_ids"] = sorted(map(token, value["mirror"]["member_ids"]))
         return digest(value)
 
     @staticmethod
@@ -723,11 +748,15 @@ class StorageDeploymentService:
 
     def _revalidate_context(self, plan, runner, *, creating=False, allowed=None):
         self._pending(allowed)
-        binding = plan.get("revision") or plan.get("continuation")
+        binding = plan.get("finalization") or plan.get("revision") or plan.get("continuation")
         if binding and runner.boot_time() != binding["boot_time"]:
             raise DeploymentError("Windows boot changed after continuation review.")
-        if plan.get("revision") and runner.no_storage_jobs() is not True:
+        if (plan.get("revision") or plan.get("finalization")) and runner.no_storage_jobs() is not True:
             raise DeploymentError("Active or unknown storage jobs block revised deployment.")
+        if plan.get("finalization"):
+            from usb_array_manager.services.deployment_finalization import finalization_code_hashes
+            if plan["finalization"]["code_hashes"] != finalization_code_hashes():
+                raise DeploymentError("Mirror finishing code changed after confirmation.")
         if self._fingerprints() != plan["fingerprints"]:
             raise DeploymentError("Authorized persistent state changed after confirmation.")
         review = self._hosts(runner, creating=creating)

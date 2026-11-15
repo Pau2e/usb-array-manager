@@ -364,10 +364,49 @@ $pool=One $pools 'exact known staging pool'
         )
 
     def no_storage_jobs(self):
-        return self._query(
-            "$ErrorActionPreference='Stop'\n"
-            "ConvertTo-Json -InputObject (@(Get-StorageJob).Count -eq 0) -Compress"
-        )
+        # Providers retain completed jobs. Completed alone does not prove success:
+        # MSFT_StorageJob pairs it with OK, Error or Degraded in OperationalStatus.
+        return self._query(r"""
+$ErrorActionPreference='Stop'
+function KnownNumber($value) {
+    return ($null -ne $value -and $value.GetType().FullName -cin @(
+        'System.Byte','System.SByte','System.Int16','System.UInt16',
+        'System.Int32','System.UInt32','System.Int64','System.UInt64',
+        'System.Single','System.Double','System.Decimal'
+    ))
+}
+$safe=$true
+foreach($job in @(Get-StorageJob)){
+    if($null -eq $job){$safe=$false; break}
+    foreach($property in @('JobState','PercentComplete','OperationalStatus','ErrorCode','ErrorDescription')){
+        if($null -eq $job.PSObject.Properties[$property]){$safe=$false; break}
+    }
+    if(-not $safe){break}
+    $state=$job.JobState
+    if($null -eq $state -or
+       (-not ($state -is [string]) -and -not $state.GetType().IsEnum) -or
+       [string]$state -cne 'Completed' -or
+       -not (KnownNumber $job.PercentComplete) -or $job.PercentComplete -ne 100 -or
+       -not (KnownNumber $job.ErrorCode) -or $job.ErrorCode -ne 0 -or
+       ($null -ne $job.ErrorDescription -and
+        (-not ($job.ErrorDescription -is [string]) -or $job.ErrorDescription -cne ''))){
+        $safe=$false; break
+    }
+    $operational=@($job.OperationalStatus)
+    if($operational.Count -ne 2){$safe=$false; break}
+    foreach($status in $operational){
+        if($null -eq $status -or
+           (-not ($status -is [string]) -and -not $status.GetType().IsEnum) -or
+           [string]$status -cnotin @('Completed','OK')){$safe=$false; break}
+    }
+    if(-not $safe -or
+       @($operational | ForEach-Object {[string]$_}) -cnotcontains 'Completed' -or
+       @($operational | ForEach-Object {[string]$_}) -cnotcontains 'OK'){
+        $safe=$false; break
+    }
+}
+ConvertTo-Json -InputObject $safe -Compress
+""") is True
 
     def _payload(self, plan, state):
         return (

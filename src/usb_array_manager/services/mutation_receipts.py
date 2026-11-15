@@ -106,6 +106,8 @@ class MutationJournal:
                     raise StateError("Source log recovery receipt/marker is untrusted.") from error
         resolved = resolved_continuations(operations)
         resolved.update(resolved_revisions(operations, log_marker=marker))
+        from usb_array_manager.services.deployment_finalization import resolved_finalizations
+        resolved.update(resolved_finalizations(operations, log_marker=marker))
         # Earlier MUTATING records retained their PRECHECK text. Present the
         # durable intent to diagnostics without rewriting historical evidence.
         for identifier, record in operations.items():
@@ -127,10 +129,10 @@ class MutationJournal:
             if not any(r["operation_id"] == record["operation_id"] for r in pending):
                 pending.append(dict(record, evidence_error="Source recovery intent requires review of its original outcome."))
         for identifier, record in operations.items():
-            if record.get("operation_type") not in {"StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment"} or record["status"] != "SUCCEEDED":
+            if record.get("operation_type") not in {"StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.finalize_deployment"} or record["status"] != "SUCCEEDED":
                 continue
             result = record.get("postcondition")
-            source = (result.get("revised_from") or result.get("continued_from")) if isinstance(result, dict) else None
+            source = (result.get("finalized_from") or result.get("revised_from") or result.get("continued_from")) if isinstance(result, dict) else None
             source_id = source.get("operation_id") if isinstance(source, dict) else None
             if resolved.get(source_id) != identifier:
                 pending.append(dict(record, evidence_error="Continuation source receipt is missing or untrusted."))
@@ -306,7 +308,7 @@ def controlled_mutation(function):
         slot = getattr(getattr(authorization, "target", None), "slot", None)
         deployment_path = preparation.store.path.parent / "storage_deployment.json"
         if deployment_path.exists() and function.__qualname__ not in {
-            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members", "StorageDeploymentService.resume_attachments", "StorageDeploymentService.recover_logs",
+            "StorageDeploymentService.deploy", "StorageDeploymentService.continue_deployment", "StorageDeploymentService.revise_deployment", "StorageDeploymentService.reattach_members", "StorageDeploymentService.resume_attachments", "StorageDeploymentService.recover_logs", "StorageDeploymentService.finalize_deployment",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."
