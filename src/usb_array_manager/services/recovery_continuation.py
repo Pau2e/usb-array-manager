@@ -99,7 +99,8 @@ def source_for_service(service):
     from usb_array_manager.services.application_logging import operation_metadata
     journal = MutationJournal(service.preparation.store.path.parent / 'mutation_operations.json').summary()
     operations = journal['operations']
-    if any(r['operation_type'] == OPERATION and r['steps'] and r['status'] != 'SUCCEEDED' for r in operations.values()):
+    if any(r['operation_type'] == OPERATION and r['steps'] and r['status'] != 'SUCCEEDED'
+           and r['operation_id'] not in journal['resolved_operations'] for r in operations.values()):
         raise ProductionError('A continuation intent already exists; reconcile its outcome before further attachment.')
     previous = service.load()['recovery']
     if not isinstance(previous, dict):

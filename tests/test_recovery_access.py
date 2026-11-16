@@ -70,6 +70,26 @@ class RecoveryAccessTests(unittest.TestCase):
         for identifier,record in self.history.items():self.assertEqual(summary['operations'][identifier],record)
         self.assertEqual(self.service.inspect()['status'],'RECOVERED')
 
+    def test_completed_access_history_allows_next_boots_confirmed_continuation(self):
+        completed=self.service.restore_access(self.confirmation())
+        self.assertEqual(self.journal.summary()['status'],'CLEAR')
+        self.assertEqual(self.journal.load()['operations'][self.previous['operation_id']]['status'],'NEEDS_REVIEW')
+        self.base.fixture.detached()
+        self.runner.boot_time=lambda:'later-boot-after-restored-access'
+        with self.assertRaisesRegex(ProductionError,'Topology or storage jobs'):
+            self.service.recover(self.base.fixture.confirmation())
+        review=self.service.review_continuation()
+        self.assertEqual(review.payload['continuation']['remaining'],['4'])
+        result=self.service.continue_recovery(RecoveryConfirmation(review,review.phrase))
+        self.assertEqual(result['status'],'RECOVERED')
+        self.assertEqual(self.journal.summary()['status'],'CLEAR')
+        for identifier,record in self.history.items():self.assertEqual(self.journal.load()['operations'][identifier],record)
+        # Losing the real terminal completion receipt must revoke its old resolutions.
+        data=self.journal.load();data['operations'].pop(completed['operation_id'])
+        StateFile(self.journal.path).commit(data)
+        self.assertEqual(self.service.inspect()['status'],'RECOVERY REQUIRED')
+        with self.assertRaises(ProductionError):self.service.review_continuation()
+
     def test_old_phrase_or_normal_recovery_cannot_execute_access_authorization(self):
         c=self.confirmation()
         for phrase in ('YES','RECOVER EXISTING ARRAY '+c.review.payload['deployment_id'][:8].upper()):
