@@ -404,6 +404,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.array_recovery.disconnect_requested.connect(lambda: self._start_array_recovery('disconnect'))
         self._backend_tab.array_recovery.continue_requested.connect(lambda: self._start_array_recovery('continue_review'))
         self._backend_tab.array_recovery.access_requested.connect(lambda: self._start_array_recovery('access_review'))
+        self._backend_tab.array_recovery.log_review_requested.connect(lambda: self._start_array_recovery('log_review'))
         self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
         self._backend_tab.storage_deployment.attachment_resume_requested.connect(self._review_deployment_attachment_resume)
         self._backend_tab.storage_deployment.log_recovery_requested.connect(self._review_deployment_log_recovery)
@@ -1380,7 +1381,8 @@ class MainWindow(QMainWindow):
             return
         service = self._array_recovery_service
         function = {'inspect': service.inspect, 'review': service.review, 'disconnect': service.prepare_disconnect,
-                    'continue_review': service.review_continuation, 'access_review': service.review_access}[action]
+                    'continue_review': service.review_continuation, 'access_review': service.review_access,
+                    'log_review': service.review_logs}[action]
         self._backend_tab.workflow_tabs.setCurrentWidget(self._backend_tab.array_recovery)
         self._start_deployment_worker('recovery_' + action, function)
 
@@ -1438,11 +1440,11 @@ class MainWindow(QMainWindow):
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
         if action.startswith('recovery_'):
-            reviewing = action in {'recovery_review', 'recovery_continue_review', 'recovery_access_review'}
+            reviewing = action in {'recovery_review', 'recovery_continue_review', 'recovery_access_review','recovery_log_review'}
             self._pending_array_recovery_review = result if reviewing else None
             if not reviewing:
                 self._backend_tab.array_recovery.set_result(result.get('result', result))
-            self._operation_feedback.result(reviewing or result['status'] in {'RECOVERED','READY TO REATTACH'},
+            self._operation_feedback.result(reviewing or result['status'] in {'RECOVERED','READY TO REATTACH','LOGS RECOVERED'},
                                             'Recovery review ready' if reviewing else result['status'])
             return
         if action in {"review", "continue_review", "revision_review", "finalization_review", "reattach_review", "attachment_resume_review", "log_recovery_review"}:
@@ -1537,9 +1539,11 @@ class MainWindow(QMainWindow):
         self._pending_array_recovery_review = None
         if pending_recovery is not None and not self._closing:
             from usb_array_manager.ui.array_recovery import RecoveryDialog
+            from usb_array_manager.services.array_log_recovery import ArrayLogReview
             self._production_review_active = True
             self._set_storage_controls_busy(True)
-            dialog = RecoveryDialog(pending_recovery, self)
+            recovering_logs = isinstance(pending_recovery,ArrayLogReview)
+            dialog = LogRecoveryDialog(pending_recovery,self) if recovering_logs else RecoveryDialog(pending_recovery, self)
             confirmation = None
             try:
                 if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -1549,7 +1553,8 @@ class MainWindow(QMainWindow):
                 self._production_review_active = False
                 self._set_storage_controls_busy(False)
             if confirmation is not None:
-                execute = (self._array_recovery_service.restore_access if pending_recovery.payload.get('completion') else
+                execute = (self._array_recovery_service.recover_logs if recovering_logs else
+                           self._array_recovery_service.restore_access if pending_recovery.payload.get('completion') else
                            self._array_recovery_service.continue_recovery if pending_recovery.payload.get('continuation')
                            else self._array_recovery_service.recover)
                 self._start_deployment_worker('recovery_execute', lambda log: execute(confirmation, log))

@@ -21,6 +21,17 @@ from usb_array_manager.services.vhdx_write_target import VHDX_IMAGE_ID_KIND
 
 
 class WindowsLogRecoveryTests(unittest.TestCase):
+    def test_source_header_inspection_is_readonly_and_never_calls_virtual_disk_open(self):
+        before=self.source.read_bytes()
+        proof=self.runner.inspect_log_source(self.member)
+        self.assertEqual(proof['file_key'],self.key)
+        self.assertEqual(proof['headers']['status'],'NONZERO_LOG_GUID')
+        self.assertEqual(proof['physical_bytes'],len(before))
+        self.assertEqual(self.source.read_bytes(),before)
+        self.runner.virtual.OpenVirtualDisk.assert_not_called()
+        self.runner.virtual.AttachVirtualDisk.assert_not_called()
+        self.runner.virtual.DetachVirtualDisk.assert_not_called()
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="synthetic-vhdx-recovery-")
         self.addCleanup(self.temporary.cleanup)

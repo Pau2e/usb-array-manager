@@ -467,7 +467,7 @@ foreach($path in $protected){
             if evidence["status"] == "NONZERO_LOG_GUID":
                 raise ProductionError(
                     "Read-only VHDX inspection blocked (Windows error 5: Access is denied). "
-                    "A validated VHDX header has a nonzero log GUID; log recovery may be required after the power event. "
+                    "A validated VHDX header has a nonzero log GUID; log recovery may be required after shutdown, restart or power interruption. "
                     "Native ownership proof is unavailable. Preserve the original files for a separately authorized recovery review; "
                     "no writable retry, repair or log replay was performed."
                 )

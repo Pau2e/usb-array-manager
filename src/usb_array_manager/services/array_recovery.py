@@ -93,7 +93,7 @@ class ArrayRecoveryService:
             raise ProductionError('Untrusted array recovery state.')
         r = data['recovery']
         if r is not None and (not isinstance(r, dict) or not {'operation_id', 'status', 'source', 'actions'} <= r.keys()
-                              or r['status'] not in {'MUTATING', 'RECOVERED', 'RECOVERY REQUIRED'}
+                              or r['status'] not in {'MUTATING', 'RECOVERED', 'RECOVERY REQUIRED','LOGS RECOVERED'}
                               or not isinstance(r['source'], dict) or not isinstance(r['actions'], list)):
             raise ProductionError('Incomplete array recovery evidence.')
         return data
@@ -125,7 +125,9 @@ class ArrayRecoveryService:
         if old and old['operation_id'] != current:
             record = journal['operations'].get(old['operation_id'])
             permitted = allowed and old['operation_id'] in receipts and digest(old) == allowed['recovery_digest']
-            if not permitted and (old['status'] != 'RECOVERED' or not record or record['status'] != 'SUCCEEDED'
+            terminal = old['status'] == 'RECOVERED' or (old['status'] == 'LOGS RECOVERED'
+                       and record and record['operation_type'] == 'ArrayRecoveryService.recover_logs')
+            if not permitted and (not terminal or not record or record['status'] != 'SUCCEEDED'
                     or digest(record['postcondition']) != digest(old)):
                 blockers.append('Previous recovery has no proven successful terminal receipt; human review required.')
         ProbeCleanupGate(self.preparation.store).require_clear()
@@ -133,6 +135,12 @@ class ArrayRecoveryService:
 
     def _observe(self, runner, allowed=None):
         data, d, history_blockers, recovery_revision = self._anchor(allowed)
+        previous = self.load()['recovery']
+        log_prepared = None
+        if previous and previous['status'] == 'LOGS RECOVERED':
+            log_prepared = {a['slot']: a['result'] for a in previous['actions']}
+            for slot, proof in log_prepared.items():
+                runner.verify_recovered(d['authorized']['members'][slot],proof)
         plan = json.loads(json.dumps(d['authorized']))
         devices = self.production.detector()
         rows, proof, blockers, hosts = {}, {}, [], []
@@ -203,6 +211,8 @@ class ArrayRecoveryService:
                       source=dict(deployment_digest=digest(d), state_revision=data['_state_revision'],
                                   fingerprints=self.deployment._fingerprints()),
                       boot_time=runner.boot_time(), pool_present=bool(target), recovery_revision=recovery_revision)
+        if log_prepared is not None:
+            result['log_prepared'] = log_prepared
         return result
 
     @logged_operation
@@ -237,6 +247,15 @@ class ArrayRecoveryService:
                         result['access_ready'] = True
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
                         result['access_blocker'] = str(error)
+                if result['status'] == 'BLOCKED' and len(result['slots']) == 4 and all(
+                        'nonzero log GUID' in r.get('error','') for r in result['slots'].values()):
+                    try:
+                        from usb_array_manager.services.array_log_recovery import ArrayLogRecovery
+                        plan=ArrayLogRecovery(self).candidate()
+                        result['log_recovery_ready']=True
+                        result['log_recovery_boot']=plan['boot_time']
+                    except (OSError,RuntimeError,ValueError,KeyError,TypeError) as error:
+                        result['log_recovery_blocker']=str(error)
                 safety_event('array_recovery_observation', result=result['status'], details=result)
                 return result
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
@@ -249,6 +268,8 @@ class ArrayRecoveryService:
     def _binding(observed):
         # Free-space changes and display letters do not change ownership.
         value = {k: observed[k] for k in ('slots', 'member_proof', 'source', 'boot_time', 'pool_present', 'backend_plan', 'identities', 'recovery_revision')}
+        if 'log_prepared' in observed:
+            value['log_prepared'] = observed['log_prepared']
         return digest(value)
 
     @staticmethod
@@ -269,6 +290,17 @@ class ArrayRecoveryService:
             return RecoveryReview(json.dumps(result, sort_keys=True))
 
     @logged_operation
+    def review_logs(self, log=lambda _: None):
+        from usb_array_manager.services.array_log_recovery import ArrayLogRecovery
+        return ArrayLogRecovery(self).review(log)
+
+    @logged_operation
+    @controlled_mutation
+    def recover_logs(self, confirmation, log=lambda _: None):
+        from usb_array_manager.services.array_log_recovery import ArrayLogRecovery
+        return ArrayLogRecovery(self).execute(confirmation,log)
+
+    @logged_operation
     @controlled_mutation
     def recover(self, confirmation, log=lambda _: None):
         if isinstance(confirmation, RecoveryConfirmation) and (
@@ -286,6 +318,10 @@ class ArrayRecoveryService:
                 result = self._observe(runner, source)
                 self._check_prefix(result, source)
                 result['continuation'] = source
+                if 'log_prepared' in source:
+                    result['log_prepared'] = source['log_prepared']
+                    for slot in source['remaining']:
+                        runner.verify_recovered(result['backend_plan']['members'][slot],source['log_prepared'][slot])
                 result['recovery_jobs'] = runner.recovery_attach_jobs(result['backend_plan'], result['identities'])
                 result['binding'] = self._binding(result)
                 return RecoveryReview(json.dumps(result, sort_keys=True))
@@ -326,6 +362,8 @@ class ArrayRecoveryService:
             try:
                 log('Revalidating the original array; no new attachment has been dispatched.')
                 current = self._observe(runner, allowed)
+                if allowed and 'log_prepared' in allowed:
+                    current['log_prepared'] = allowed['log_prepared']
                 if (current['status'] != 'READY TO REATTACH' or self._binding(current) != approved['binding']
                         or self._binding(approved) != approved['binding']):
                     raise ProductionError('Recovery identity, state, boot or topology changed after confirmation.')
@@ -370,6 +408,8 @@ class ArrayRecoveryService:
                             raise ProductionError('A previously attached member changed after confirmation.')
                     if fresh['slots'][slot]['attachment'] != 'DETACHED':
                         raise ProductionError('Unowned intervening attachment; no adoption.')
+                    if 'log_prepared' in approved:
+                        runner.verify_recovered(approved['backend_plan']['members'][slot],approved['log_prepared'][slot])
                     mutation_step('RECOVER_ATTACH_SLOT_' + slot, fresh)
                     log('Slot ' + slot + ': durable intent saved; final target and job revalidation before attach.')
                     # Re-observe immediately after durable intent, before native dispatch.
@@ -379,6 +419,8 @@ class ArrayRecoveryService:
                     if self._binding(again) != self._binding(fresh) or not jobs_match:
                         raise ProductionError('Recovery target changed immediately before native attachment.')
                     member = approved['backend_plan']['members'][slot]
+                    if 'log_prepared' in approved:
+                        runner.verify_recovered(member,approved['log_prepared'][slot])
                     runner.attach(member, permanent=True)
                     proof = runner.capture_attachment(member, self.deployment.store.load()['deployment']['member_proof'][slot])
                     r['actions'].append(dict(slot=slot, proof=proof))

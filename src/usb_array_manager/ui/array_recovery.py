@@ -36,6 +36,7 @@ class RecoveryPage(QWidget):
     disconnect_requested = Signal()
     continue_requested = Signal()
     access_requested = Signal()
+    log_review_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -51,6 +52,7 @@ class RecoveryPage(QWidget):
         self.disconnect_button = QPushButton('Prepare safe disconnect (read-only; no detach)')
         self.continue_button = QPushButton('Review continuing verified partial recovery…')
         self.access_button = QPushButton('Review restoring access to verified existing volume…')
+        self.log_button = QPushButton('Prepare VHDX log recovery (local copies only)…')
         for button, signal in ((self.inspect_button, self.inspect_requested), (self.review_button, self.review_requested),
                                (self.disconnect_button, self.disconnect_requested)):
             button.clicked.connect(signal.emit)
@@ -59,9 +61,12 @@ class RecoveryPage(QWidget):
         layout.addWidget(self.continue_button)
         self.access_button.clicked.connect(self.access_requested.emit)
         layout.addWidget(self.access_button)
+        self.log_button.clicked.connect(self.log_review_requested.emit)
+        layout.addWidget(self.log_button)
         self.ready = False
         self.continuation_ready = False
         self.access_ready = False
+        self.log_ready = False
         self.set_busy(False)
 
     def set_busy(self, busy):
@@ -70,11 +75,13 @@ class RecoveryPage(QWidget):
         self.review_button.setEnabled(not busy and self.ready)
         self.continue_button.setEnabled(not busy and self.continuation_ready)
         self.access_button.setEnabled(not busy and self.access_ready)
+        self.log_button.setEnabled(not busy and self.log_ready)
 
     def set_result(self, result):
         self.ready = result.get('status') == 'READY TO REATTACH' and not result.get('blockers')
         self.continuation_ready = result.get('continuation_ready') is True
         self.access_ready = result.get('access_ready') is True
+        self.log_ready = result.get('log_recovery_ready') is True
         lines = ['Last inspection: ' + result.get('status', 'RECOVERY REQUIRED')]
         if 'disconnect' in result:
             lines.insert(0, 'DISCONNECT PREPARATION ONLY — keep all USB members connected. No detach performed.')
@@ -99,6 +106,12 @@ class RecoveryPage(QWidget):
             lines.append('Next action: review access to the existing volume using ' + result['volume_access']['target_letter'] + ':')
         elif result.get('access_blocker'):
             lines.append('Access review: ' + result['access_blocker'])
+        if self.log_ready:
+            lines.append('Next action: prepare local reference/trial copies. Original VHDX log replay requires separate typed confirmation.')
+        if result.get('status') == 'LOGS RECOVERED':
+            lines.append('VHDX logs prepared; inspect existing array before separately authorizing attachment.')
+        if result.get('log_recovery_blocker'):
+            lines.append('VHDX log preparation: ' + result['log_recovery_blocker'])
         self.summary.setText('\n'.join(lines))
         self.details.setPlainText(json.dumps(result, indent=2, sort_keys=True))
         self.set_busy(False)

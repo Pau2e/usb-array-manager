@@ -373,6 +373,12 @@ class WindowsLogRecoveryRunner(WindowsDeploymentRunner):
             )
         return proof
 
+    def inspect_log_source(self, member):
+        """Read-only file identity/header evidence, without a virtual-disk open."""
+        path, key = self._pin_source(member)
+        with self._guard(path):
+            return dict(file_key=key, headers=self._headers(path, 'NONZERO_LOG_GUID'), physical_bytes=path.stat().st_size)
+
     def _verify_source_locked(self, member, proof):
         source, key = self._pin_source(member)
         if (proof.get("slot") != member["slot"]

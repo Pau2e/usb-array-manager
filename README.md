@@ -25,6 +25,15 @@ letter is retained. It never reattaches members, formats, repairs, recreates the
 array or takes another volume's letter. Verified final access and an intact new
 terminal receipt are required before the earlier recovery receipts are resolved.
 
+If native read-only inspection is blocked by pending VHDX transaction logs after
+restart, the recovery page can offer **Prepare VHDX log recovery (local copies
+only)…**. It preserves byte-exact reference backups on the PC and tests Windows
+log replay on separate disposable copies. Only after all four copy identities
+are verified can a distinct `RECOVER ARRAY VHDX LOGS` confirmation authorize
+replay on the original files. It does not attach members or recreate storage.
+Inspect and separately review existing-member attachment afterward. Partial or
+uncertain replay remains blocked; original files and recovery evidence are kept.
+
 Read-only commands: `usb-array-diagnostics recovery` and
 `usb-array-diagnostics disconnect-plan`. Safe disconnect is **preparation only**:
 no live detach/eject command is enabled. The array must remain connected until

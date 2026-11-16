@@ -62,9 +62,12 @@ def verified_prefix(previous, operations, deployment):
         valid = False
     if not valid:
         raise ProductionError('Continuation requires the exact fully verified prefix, unchanged receipt and no unverified later intent.')
-    return dict(operation_id=previous['operation_id'], receipt_digest=digest(record), recovery_digest=digest(previous),
+    source = dict(operation_id=previous['operation_id'], receipt_digest=digest(record), recovery_digest=digest(previous),
                 deployment_digest=digest(deployment), deployment_receipt_digest=digest(root),
                 boot_time=auth['boot_time'], preserved=prefix, remaining=detached[len(done):])
+    if 'log_prepared' in auth:
+        source['log_prepared'] = auth['log_prepared']
+    return source
 
 
 def validate_attach_jobs(jobs, plan, identities):

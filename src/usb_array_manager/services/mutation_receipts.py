@@ -128,6 +128,10 @@ class MutationJournal:
             r for identifier, r in operations.items()
             if r["status"] not in TERMINAL and identifier not in resolved
         ]
+        from usb_array_manager.services.array_log_recovery import validate_history
+        for record in validate_history(self.path.parent, operations):
+            if not any(r['operation_id'] == record['operation_id'] for r in pending):
+                pending.append(dict(record,evidence_error='Existing-array VHDX log recovery is incomplete.'))
         if marker is not None and operations[marker["operation_id"]]["status"] != "SUCCEEDED":
             record = operations[marker["operation_id"]]
             if not any(r["operation_id"] == record["operation_id"] for r in pending):
@@ -298,6 +302,13 @@ def mutation_result(command_result, postcondition):
     receipt.save()
 
 
+def require_current_receipt_revision():
+    """Reject a foreign journal write before dispatching a recorded mutation."""
+    receipt = _active.get()
+    if receipt is None or receipt.journal.load()._revision != receipt.data._revision:
+        raise StateError('Mutation receipt revision changed before dispatch; preserve the recorded intent.')
+
+
 def controlled_mutation(function):
     """Observe existing confirmations and checks without synthesizing authorization."""
 
@@ -328,6 +339,7 @@ def controlled_mutation(function):
             "ArrayRecoveryService.recover",
             "ArrayRecoveryService.continue_recovery",
             "ArrayRecoveryService.restore_access",
+            "ArrayRecoveryService.recover_logs",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."
