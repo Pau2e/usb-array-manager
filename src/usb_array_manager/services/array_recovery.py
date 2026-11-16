@@ -55,7 +55,7 @@ class RecoveryReview:
                      'Reviewed access letter: ' + access['target_letter'] + ':',
                      'An occupied letter is never taken from another volume.',
                      'No create, format, repair, detach or deletion. Original receipts are retained.',
-                     'Final mounted-volume verification is required before closing the pending recovery.']
+                     'Final mounted-volume verification and a successful operation receipt are required.']
         return '\n'.join(lines)
 
 
@@ -233,9 +233,11 @@ class ArrayRecoveryService:
                         result['continuation_remaining'] = source['remaining']
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
                         result['continuation_blocker'] = str(error)
+                if result['status'] in {'RECOVERY REQUIRED', 'ACCESS REQUIRED'}:
                     try:
                         from usb_array_manager.services.recovery_volume_access import access_snapshot
-                        source = self._completion_source()
+                        source = (self._access_only_source(result) if result['status'] == 'ACCESS REQUIRED'
+                                  else self._completion_source())
                         eligible = dict(result, status=('RECOVERED' if ((result.get('live') or {}).get('volume') or {}).get('letter')
                                                        else 'ACCESS REQUIRED'),
                                         blockers=[b for b in result['blockers'] if b not in result['history_blockers']])
@@ -470,6 +472,21 @@ class ArrayRecoveryService:
             raise ProductionError('An unrelated incomplete mutation blocks access restoration.')
         return source
 
+    def _access_only_source(self, observed):
+        from usb_array_manager.services.recovery_completion import access_only_source
+        journal = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json').summary()
+        if any(r['operation_id'] != operation_metadata()['operation_id'] for r in journal['pending']):
+            raise ProductionError('An incomplete mutation blocks clean volume access restoration.')
+        return access_only_source(self.load()['recovery'], journal['operations'],
+                                  self.deployment.store.load()['deployment'], observed)
+
+    def _access_source(self, runner, *, access_only=False):
+        observed = self._observe(runner)
+        if access_only or (observed['status'] == 'ACCESS REQUIRED' and not observed['blockers']):
+            return self._access_only_source(observed), observed
+        source = self._completion_source()
+        return source, self._observe(runner, source)
+
     @staticmethod
     def _check_completion(observed, source):
         if (observed['status'] not in {'RECOVERED', 'ACCESS REQUIRED'} or observed['blockers']
@@ -487,10 +504,9 @@ class ArrayRecoveryService:
     def review_access(self, log=lambda _: None):
         from usb_array_manager.services.recovery_volume_access import access_snapshot
         with self.preparation.store.exclusive():
-            source = self._completion_source()
             runner = self.deployment.runner_factory()
             try:
-                observed = self._observe(runner, source)
+                source, observed = self._access_source(runner)
                 self._check_completion(observed, source)
                 d = dict(self.deployment.store.load()['deployment'], member_proof=observed['member_proof'])
                 access = access_snapshot(runner, observed['backend_plan'], d, live=observed['live'])
@@ -511,14 +527,14 @@ class ArrayRecoveryService:
         confirmation.check()
         approved = confirmation.review.payload
         with self.preparation.store.exclusive():
-            source = self._completion_source()
-            if source != approved['completion']:
-                raise ProductionError('Access restoration source changed after review.')
             runner = self.deployment.runner_factory()
             state = self.load()
             started = False
             try:
-                observed = self._observe(runner, source)
+                source, observed = self._access_source(runner, access_only=approved['completion'].get('access_only') is True)
+                # JSON type changes must invalidate intent: Python considers True == 1.
+                if digest(source) != digest(approved['completion']):
+                    raise ProductionError('Access restoration source changed after review.')
                 self._check_completion(observed, source)
                 if self._binding(observed) != approved['binding'] or self._binding(approved) != approved['binding']:
                     raise ProductionError('Existing volume identity, boot, topology or state changed after access review.')

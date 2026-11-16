@@ -110,8 +110,10 @@ class MutationJournal:
         resolved.update(resolved_finalizations(operations, log_marker=marker))
         from usb_array_manager.services.recovery_continuation import resolved_recovery_continuations
         resolved.update(resolved_recovery_continuations(operations))
-        from usb_array_manager.services.recovery_completion import resolved_recovery_completions
-        resolved.update(resolved_recovery_completions(operations))
+        from usb_array_manager.services.recovery_completion import validated_recovery_completions
+        access_completions = validated_recovery_completions(operations)
+        resolved.update({pending: identifier for identifier, source in access_completions.items()
+                         for pending in source['pending_operation_ids']})
         # Earlier MUTATING records retained their PRECHECK text. Present the
         # durable intent to diagnostics without rewriting historical evidence.
         for identifier, record in operations.items():
@@ -138,10 +140,8 @@ class MutationJournal:
                 pending.append(dict(record, evidence_error="Source recovery intent requires review of its original outcome."))
         for identifier, record in operations.items():
             if record['operation_type'] == 'ArrayRecoveryService.restore_access' and record['status'] == 'SUCCEEDED':
-                outcome = record['postcondition']
-                source = outcome.get('completed_from') if isinstance(outcome, dict) else None
-                ids = source.get('pending_operation_ids') if isinstance(source, dict) else None
-                if not ids or any(resolved.get(i) != identifier for i in ids):
+                source = access_completions.get(identifier)
+                if source is None or any(resolved.get(i) != identifier for i in source['pending_operation_ids']):
                     pending.append(dict(record, evidence_error='Access completion history is missing or untrusted.'))
             if record['operation_type'] == 'ArrayRecoveryService.continue_recovery' and record['status'] == 'SUCCEEDED':
                 outcome = record['postcondition']

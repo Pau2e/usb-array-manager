@@ -26,11 +26,15 @@ background synchronization; the application issues no repair command.
 
 If every original member is verified and the same healthy NTFS volume has no
 drive letter, inspection can offer **Review restoring access to verified existing
-volume…**. This requires a separate `RESTORE ARRAY ACCESS` confirmation. It can
+volume…**, including when no earlier recovery failed. This requires a separate
+`RESTORE ARRAY ACCESS` confirmation. Clean access-only plans bind the successful
+deployment and any prior successful recovery, with no pending mutation to close.
+Interrupted-recovery plans retain their original receipt reconciliation. It can
 restore only the original preferred letter when free; a currently valid different
 letter is retained. It never reattaches members, formats, repairs, recreates the
 array or takes another volume's letter. Verified final access and an intact new
-terminal receipt are required before the earlier recovery receipts are resolved.
+terminal receipt are required; earlier pending receipts are resolved only by the
+historical-recovery path.
 
 If native read-only inspection is blocked by pending VHDX transaction logs after
 restart, the recovery page can offer **Prepare VHDX log recovery (local copies
@@ -47,6 +51,11 @@ Read-only commands: `usb-array-diagnostics recovery` and
 no live detach/eject command is enabled. The array must remain connected until
 a safe hardware procedure is separately reviewed. Reboot/reconnect acceptance
 still requires a human-controlled live test; see [the v0.8.5 report](docs/v0.8.5-report.md).
+
+For completed arrays, `backend` and `summary` diagnostics use the same recovery
+reconciler and current attachment identities. `backend.recovery` preserves the
+actual recovery status; `current_array_proven` is true only for a recovered array
+without blockers. Historical deployment evidence remains unchanged.
 
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.

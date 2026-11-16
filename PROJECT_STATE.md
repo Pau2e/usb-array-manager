@@ -2,9 +2,28 @@
 
 ## Current version
 
-**v0.8.4 — controlled Storage Spaces mirror deployment**
+**v0.8.5 — restart / reconnect recovery**
 
-### Current live checkpoint — 2026-11-16
+### Current development checkpoint — 2026-11-16
+
+The original 48 GiB two-copy/two-column mirror and NTFS volume were created in
+v0.8.4. The latest recorded successful recovery restored M: at 12:05 Bangkok on
+16 November, operation 90cbab80ce064de99cc5ca72e9719508. Treat that as recorded
+evidence; fresh read-only recovery inspection establishes current live state.
+
+The v0.8.5 review corrections add separately confirmed access-only restoration
+when all four original members are healthy but their volume has no letter, even
+without an earlier failed recovery. They also align backend/summary diagnostics
+with current native identities from the existing recovery reconciler. Pending or
+untrusted histories remain blocked. Development dispatches no live storage action.
+See docs/v0.8.5-report.md for architecture, evidence, validation and manual tests.
+
+The review fixes passed the full 1268-method regression suite. Final canonical
+authorization hardening also passed 21 standalone-access and seven receipt tests.
+The existing PC journal was inspected read-only and remained CLEAR with 25
+operations and zero pending; this does not replace fresh live-array inspection.
+
+### Historical v0.8.4 checkpoint — 2026-11-16
 
 The user-confirmed source log recovery succeeded for all four files in operation
 16ef3eac89714d7383990e5a83e77911. Source reattachment operation

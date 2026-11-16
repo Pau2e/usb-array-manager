@@ -19,6 +19,62 @@ def _same_proofs(expected, current):
             and all(ArrayRecoveryService._same_attachment(p, current[s]) for s, p in expected.items()))
 
 
+def access_only_source(previous, operations, deployment, observed):
+    """Bind a clean letter-only action to proven deployment and current members.
+
+    This never resolves an interrupted mutation. Its receipt anchors remain
+    nonempty even though there are no pending operations to reconcile.
+    """
+    from usb_array_manager.services.storage_deployment import verify_observation
+    try:
+        identifier = deployment['operation_id']
+        root = operations[identifier]
+        plan = dict(deployment['authorized'], other_pools=observed['backend_plan']['other_pools'])
+        proof = observed['member_proof']
+        valid = (
+            deployment['status'] == 'COMPLETE' and deployment['stage'] == 'FINAL_VERIFIED'
+            and root['status'] == 'SUCCEEDED' and digest(root['postcondition']) == digest(deployment)
+            and root['operation_type'] in {'StorageDeploymentService.deploy', 'StorageDeploymentService.continue_deployment',
+                                           'StorageDeploymentService.revise_deployment', 'StorageDeploymentService.finalize_deployment'}
+            and observed['status'] in {'ACCESS REQUIRED', 'RECOVERED'}
+            and not observed['blockers'] and not observed['history_blockers']
+            and observed['source']['deployment_digest'] == digest(deployment)
+            and observed['backend_plan'] == plan and observed['identities'] == deployment['identities']
+            and observed['deployment_id'] == plan['deployment_id']
+            and isinstance(observed['boot_time'], str) and bool(observed['boot_time'])
+            and set(proof) == set(observed['slots']) == {'1', '2', '3', '4'})
+        for slot, member in plan['members'].items():
+            row, current = observed['slots'][slot], proof[slot]
+            valid = valid and (
+                row['usb'] == row['file'] == 'PRESENT' and row['identity'] == 'PROVEN'
+                and row['attachment'] == 'ATTACHED' and row['path'] == member['path']
+                and current['attached'] is True and current['path'] == member['path']
+                and current['logical_bytes'] == member['logical_bytes']
+                and token(current['image_id']) == token(member['expected_image_id'])
+                and token(current['physical_unique_id']) == token(member['virtual_identity']['physical_unique_id']))
+        for field in ('image_id', 'physical_unique_id', 'physical_object_id', 'physical_device_id', 'device_path'):
+            values = [token(p[field]) for p in proof.values()]
+            valid = valid and all(values) and len(set(values)) == 4
+        verify_observation(plan, dict(deployment, member_proof=proof), observed['live'],
+                           'FINAL_VERIFIED', require_drive_letter=False)
+        receipts = {identifier: digest(root)}
+        if previous is not None:
+            record = operations[previous['operation_id']]
+            valid = valid and (
+                previous['status'] == 'RECOVERED' and record['status'] == 'SUCCEEDED'
+                and record['operation_type'] in {'ArrayRecoveryService.recover', 'ArrayRecoveryService.continue_recovery', OPERATION}
+                and digest(record['postcondition']) == digest(previous))
+            receipts[previous['operation_id']] = digest(record)
+    except (KeyError, TypeError, ValueError, RuntimeError, AttributeError):
+        valid = False
+    if not valid:
+        raise ProductionError('Clean volume access requires a proven deployment, terminal history and four healthy original attachments.')
+    return dict(access_only=True, pending_operation_ids=[], receipt_digests=receipts,
+                recovery_digest=digest(previous), deployment_digest=digest(deployment),
+                deployment_receipt_digest=digest(root), boot_time=observed['boot_time'],
+                source=observed['source'], preserved=proof)
+
+
 def completion_source(previous, operations, deployment):
     """Accept a fully verified last attach, never an unknown attachment outcome."""
     from usb_array_manager.services.array_recovery import ArrayRecoveryService, RecoveryReview
@@ -153,19 +209,22 @@ def _normal_completion_source(previous, operations, deployment):
                 source=auth['source'], preserved=preserved)
 
 
-def resolved_recovery_completions(operations):
-    """Only mounted final proof and a terminal receipt resolve both source records."""
+def validated_recovery_completions(operations):
+    """Validate access receipts, including clean actions with no history to resolve."""
     from usb_array_manager.services.array_recovery import ArrayRecoveryService, RecoveryReview
     from usb_array_manager.services.storage_deployment import verify_observation
-    resolved = {}
+    validated = {}
     for identifier, record in operations.items():
         if record.get('operation_type') != OPERATION or record.get('status') != 'SUCCEEDED':
             continue
         try:
             result = record['postcondition']
             deployment = result['deployment_snapshot']
-            source = completion_source(result['previous_recovery'], operations, deployment)
             auth = json.loads(record['authorized_identity_snapshot']['review']['payload_json'])
+            if auth['completion'].get('access_only') is True:
+                source = access_only_source(result['previous_recovery'], operations, deployment, auth)
+            else:
+                source = completion_source(result['previous_recovery'], operations, deployment)
             final = result['result']
             access = auth['volume_access']
             letter = access['target_letter']
@@ -177,7 +236,8 @@ def resolved_recovery_completions(operations):
                 and final.get('storage_jobs_quiet') is True
                 and record.get('ended_at') and result['operation_id'] == identifier
                 and all(record[k] == result[k] for k in ('session_id', 'app_version', 'git_revision'))
-                and auth == result['authorized'] and auth['completion'] == result['completed_from'] == source
+                and digest(auth) == digest(result['authorized'])
+                and digest(auth['completion']) == digest(result['completed_from']) == digest(source)
                 and auth['source'] == final['source'] == source['source']
                 and auth['boot_time'] == final['boot_time'] == source['boot_time']
                 and auth['backend_plan'] == final['backend_plan']
@@ -214,5 +274,11 @@ def resolved_recovery_completions(operations):
         except (KeyError, TypeError, ValueError, RuntimeError, AttributeError):
             valid = False
         if valid:
-            resolved.update({i: identifier for i in source['pending_operation_ids']})
-    return resolved
+            validated[identifier] = source
+    return validated
+
+
+def resolved_recovery_completions(operations):
+    """Only validated mounted final proof resolves an exact pending source record."""
+    return {pending: identifier for identifier, source in validated_recovery_completions(operations).items()
+            for pending in source['pending_operation_ids']}

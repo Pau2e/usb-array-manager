@@ -380,6 +380,31 @@ class RecoveryWorkerUiTests(unittest.TestCase):
         self.service.attach.assert_not_called()
         self.service.inspect.assert_not_called()
 
+    def test_standalone_access_required_uses_its_own_confirmation_without_attachment(self):
+        from usb_array_manager.services.array_recovery import RecoveryConfirmation
+        page=self.enable_access()
+        payload=self.access_review().payload
+        payload['status']='ACCESS REQUIRED'
+        payload['completion']=dict(access_only=True,pending_operation_ids=[])
+        review=RecoveryReview(json.dumps(payload))
+        self.service.review_access.return_value=review
+        self.service.restore_access.return_value=dict(status='RECOVERED')
+        self.service.inspect.return_value=dict(status='RECOVERED',slots={},blockers=[],
+            live=dict(volume=dict(filesystem='NTFS',health='Healthy',letter='M')))
+        page.set_result(dict(status='ACCESS REQUIRED',slots={},live=None,blockers=[],
+                             access_ready=True,volume_access=dict(target_letter='M')))
+        self.assertTrue(page.access_button.isEnabled());self.assertFalse(page.review_button.isEnabled())
+        with patch('usb_array_manager.ui.array_recovery.RecoveryDialog') as dialog:
+            dialog.return_value.exec.return_value=QDialog.DialogCode.Accepted
+            dialog.return_value.confirmation.return_value=RecoveryConfirmation(review,review.phrase)
+            page.access_button.click();self.fixture.finish()
+        self.service.restore_access.assert_called_once()
+        self.assertEqual(review.phrase,'RESTORE ARRAY ACCESS ABCD1234')
+        self.assertIn('Last inspection: RECOVERED',page.summary.text())
+        self.assertIn('M:',page.summary.text())
+        self.service.recover.assert_not_called();self.service.continue_recovery.assert_not_called()
+        self.service.attach.assert_not_called()
+
     def switch_tabs_rapidly(self, count=20):
         tabs=self.window._backend_tab.workflow_tabs
         page=self.window._backend_tab.array_recovery

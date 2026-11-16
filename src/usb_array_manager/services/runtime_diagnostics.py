@@ -169,15 +169,37 @@ class RuntimeDiagnostics:
 
     def _backend(self, devices):
         if self.deployment.store.path.exists():
-            deployed = self.deployment.inspect()
-            return {
-                "source": "storage_deployment_readonly",
+            recorded = self.deployment.store.load()["deployment"]
+            recovery = None
+            if recorded and recorded["status"] == "COMPLETE":
+                from usb_array_manager.services.array_recovery import ArrayRecoveryService
+
+                # Keep immutable deployment evidence, but rediscover transient
+                # attachment addresses through the established recovery proof.
+                recovery = ArrayRecoveryService(self.deployment).inspect()
+                recovered = recovery["status"] == "RECOVERED" and not recovery.get("blockers")
+                deployed = {
+                    "status": "COMPLETE" if recovered else "RECOVERY REQUIRED",
+                    "recorded": recorded, "live": recovery.get("live"),
+                    "blockers": recovery.get("blockers", []),
+                }
+            else:
+                deployed = self.deployment.inspect()
+            result = {
+                "source": "array_recovery_readonly" if recovery is not None else "storage_deployment_readonly",
                 "current_session_four_member_proof": False,
                 "assessments": [], "checks": [],
                 "host_preparation": {str(s): dict(zip(("status", "reason"), self.preparation.status(s, devices))) for s in range(1, 5)},
-                "production_gate": {"eligible": False, "reason": "Deployment evidence exists; use deployment diagnostics."},
+                "production_gate": {"eligible": False, "reason": (
+                    "Deployment evidence exists; use recovery diagnostics for current existing-array proof."
+                    if recovery is not None else "Deployment evidence exists; use deployment diagnostics."
+                )},
                 "deployment": deployed,
             }
+            if recovery is not None:
+                result["recovery"] = recovery
+                result["current_array_proven"] = recovered
+            return result
         displayed = self.slots.reconcile(devices, persist=False)
         ambiguous = self.slots.ambiguous_slots(devices)
         plan = self.plan_store.load()
@@ -268,7 +290,11 @@ class RuntimeDiagnostics:
             backend = {"error": _error(error)}
             gate = {"eligible": False, "reason": str(error)}
         deployed = backend.get("deployment")
-        eligible = deployed["status"] == "COMPLETE" if deployed else gate["eligible"]
+        recovery = backend.get("recovery")
+        if recovery is not None:
+            eligible = recovery["status"] == "RECOVERED" and not recovery.get("blockers")
+        else:
+            eligible = deployed["status"] == "COMPLETE" if deployed else gate["eligible"]
         return {
             "status": "BLOCKED" if operations["status"] != "CLEAR" or cleanup["blocked"] or not eligible or state["status"] == "INVALID" else "READY",
             "operations": operations,

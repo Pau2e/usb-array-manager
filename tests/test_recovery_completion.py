@@ -1,13 +1,17 @@
 import copy
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_recovery_continuation as continuation
 import test_array_recovery as recovery
 from usb_array_manager.services.array_recovery import ArrayRecoveryService, RecoveryReview
 from usb_array_manager.services.production_vhdx import ProductionError
-from usb_array_manager.services.recovery_completion import completion_source, resolved_recovery_completions
+from usb_array_manager.services.recovery_completion import (
+    completion_source, resolved_recovery_completions, validated_recovery_completions,
+)
 
 
 class RecoveryCompletionEvidenceTests(unittest.TestCase):
@@ -98,6 +102,25 @@ class RecoveryCompletionEvidenceTests(unittest.TestCase):
         self.assertEqual(resolved_recovery_completions(operations), expected)
         for i in source['pending_operation_ids']:
             self.assertEqual(operations[i], self.operations[i])
+
+    def test_conflicting_valid_completions_cannot_both_resolve_the_same_pending_history(self):
+        from usb_array_manager.services.mutation_receipts import MutationJournal
+
+        operations, source, first = self.valid_completion()
+        second = 'conflicting-second-access-completion'
+        duplicate = copy.deepcopy(operations[first])
+        duplicate['operation_id'] = duplicate['postcondition']['operation_id'] = second
+        operations[second] = duplicate
+        self.assertEqual(set(validated_recovery_completions(operations)), {first, second})
+        before = copy.deepcopy(operations)
+        with tempfile.TemporaryDirectory(prefix='synthetic-conflicting-access-') as folder:
+            journal = MutationJournal(Path(folder) / 'mutation_operations.json')
+            with patch.object(journal, 'load', return_value={'schema_version': 1, 'operations': operations}):
+                summary = journal.summary()
+        self.assertEqual(summary['status'], 'NEEDS_REVIEW')
+        self.assertIn(first, {r['operation_id'] for r in summary['pending']})
+        self.assertEqual(summary['resolved_operations'], {i: second for i in source['pending_operation_ids']})
+        self.assertEqual(operations, before)
 
     def test_already_mounted_verification_has_zero_mutation_steps_or_actions(self):
         operations, source, identifier = self.valid_completion(lettered=True)
