@@ -17,6 +17,14 @@ confirmation for the one remaining original member. Unknown jobs, uncertain
 attach intents or changed evidence remain blocked. Windows may resume its own
 background synchronization; the application issues no repair command.
 
+If every original member is verified and the same healthy NTFS volume has no
+drive letter, inspection can offer **Review restoring access to verified existing
+volume…**. This requires a separate `RESTORE ARRAY ACCESS` confirmation. It can
+restore only the original preferred letter when free; a currently valid different
+letter is retained. It never reattaches members, formats, repairs, recreates the
+array or takes another volume's letter. Verified final access and an intact new
+terminal receipt are required before the earlier recovery receipts are resolved.
+
 Read-only commands: `usb-array-diagnostics recovery` and
 `usb-array-diagnostics disconnect-plan`. Safe disconnect is **preparation only**:
 no live detach/eject command is enabled. The array must remain connected until

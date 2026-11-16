@@ -22,6 +22,8 @@ class RecoveryReview:
 
     @property
     def phrase(self):
+        if self.payload.get('completion'):
+            return 'RESTORE ARRAY ACCESS ' + self.payload['deployment_id'][:8].upper()
         if self.payload.get('continuation'):
             return 'CONTINUE EXISTING ARRAY ' + self.payload['deployment_id'][:8].upper()
         return "RECOVER EXISTING ARRAY " + self.payload['deployment_id'][:8].upper()
@@ -43,6 +45,17 @@ class RecoveryReview:
                       'Windows has a suspended job belonging to this exact mirror, or storage is quiet.',
                       'Attaching the original member may let Windows resume its existing background synchronization.',
                       'No Repair, Resume-StorageJob, cancellation or other job mutation command is issued.']
+        if p.get('completion'):
+            access = p['volume_access']
+            lines = ['Restore access to the exact healthy existing NTFS volume.',
+                     'All four original attachments are already proven; no attach is dispatched.',
+                     'Pool: ' + p['identities']['pool_id'], 'Mirror: ' + p['identities']['mirror_id'],
+                     'Volume: ' + p['identities']['volume_id'],
+                     'Current letter: ' + (access['current_letter'] or '(none)'),
+                     'Reviewed access letter: ' + access['target_letter'] + ':',
+                     'An occupied letter is never taken from another volume.',
+                     'No create, format, repair, detach or deletion. Original receipts are retained.',
+                     'Final mounted-volume verification is required before closing the pending recovery.']
         return '\n'.join(lines)
 
 
@@ -95,21 +108,23 @@ class ArrayRecoveryService:
             raise ProductionError('Recovery requires the original proven successful deployment receipt.')
         current = operation_metadata()['operation_id']
         if allowed:
-            old_receipt = journal['operations'].get(allowed['operation_id'])
-            if not old_receipt or digest(old_receipt) != allowed['receipt_digest'] or digest(d) != allowed['deployment_digest']:
+            receipts = allowed.get('receipt_digests') or {allowed['operation_id']: allowed['receipt_digest']}
+            if digest(d) != allowed['deployment_digest'] or any(
+                    identifier not in journal['operations'] or digest(journal['operations'][identifier]) != checksum
+                    for identifier, checksum in receipts.items()):
                 raise ProductionError('Authorized recovery continuation history changed.')
             if digest(receipt) != allowed['deployment_receipt_digest']:
                 raise ProductionError('Original deployment receipt changed after continuation review.')
         blockers = ['An interrupted or untrusted mutation requires human review before recovery.'] if any(
-            r['operation_id'] != current and not (allowed and r['operation_id'] == allowed['operation_id']
-                and digest(r) == allowed['receipt_digest']) for r in journal['pending']) else []
+            r['operation_id'] != current and not (allowed and r['operation_id'] in receipts
+                and digest(r) == receipts[r['operation_id']]) for r in journal['pending']) else []
         if digest(self.production.manifest.load()) != d['authorized']['manifest_digest']:
             raise ProductionError('Production manifest changed since deployment.')
         state = self.load()
         old = state['recovery']
         if old and old['operation_id'] != current:
             record = journal['operations'].get(old['operation_id'])
-            permitted = allowed and old['operation_id'] == allowed['operation_id'] and digest(old) == allowed['recovery_digest']
+            permitted = allowed and old['operation_id'] in receipts and digest(old) == allowed['recovery_digest']
             if not permitted and (old['status'] != 'RECOVERED' or not record or record['status'] != 'SUCCEEDED'
                     or digest(record['postcondition']) != digest(old)):
                 blockers.append('Previous recovery has no proven successful terminal receipt; human review required.')
@@ -173,8 +188,8 @@ class ArrayRecoveryService:
             current = dict(d, member_proof=proof)
             try:
                 live = runner.snapshot(plan, current)
-                verify_observation(plan, current, live, 'FINAL_VERIFIED')
-                status = 'RECOVERED'
+                verify_observation(plan, current, live, 'FINAL_VERIFIED', require_drive_letter=False)
+                status = 'RECOVERED' if live['volume']['letter'] else 'ACCESS REQUIRED'
             except ProductionError as error:
                 status = 'DEGRADED'
                 blockers.append(str(error))
@@ -208,6 +223,20 @@ class ArrayRecoveryService:
                         result['continuation_remaining'] = source['remaining']
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
                         result['continuation_blocker'] = str(error)
+                    try:
+                        from usb_array_manager.services.recovery_volume_access import access_snapshot
+                        source = self._completion_source()
+                        eligible = dict(result, status=('RECOVERED' if ((result.get('live') or {}).get('volume') or {}).get('letter')
+                                                       else 'ACCESS REQUIRED'),
+                                        blockers=[b for b in result['blockers'] if b not in result['history_blockers']])
+                        self._check_completion(eligible, source)
+                        d = dict(self.deployment.store.load()['deployment'], member_proof=result['member_proof'])
+                        result['volume_access'] = access_snapshot(runner, result['backend_plan'], d, live=result['live'])
+                        if not result['volume_access']['available'] or runner.no_storage_jobs() is not True:
+                            raise ProductionError('The original access letter is occupied or storage jobs are not quiet.')
+                        result['access_ready'] = True
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+                        result['access_blocker'] = str(error)
                 safety_event('array_recovery_observation', result=result['status'], details=result)
                 return result
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
@@ -242,7 +271,8 @@ class ArrayRecoveryService:
     @logged_operation
     @controlled_mutation
     def recover(self, confirmation, log=lambda _: None):
-        if isinstance(confirmation, RecoveryConfirmation) and confirmation.review.payload.get('continuation'):
+        if isinstance(confirmation, RecoveryConfirmation) and (
+                confirmation.review.payload.get('continuation') or confirmation.review.payload.get('completion')):
             raise ProductionError('Use the separately confirmed continuation service.')
         return self._execute(confirmation, log)
 
@@ -276,7 +306,8 @@ class ArrayRecoveryService:
     @controlled_mutation
     def continue_recovery(self, confirmation, log=lambda _: None):
         from usb_array_manager.services.recovery_continuation import source_for_service
-        if not isinstance(confirmation, RecoveryConfirmation) or not confirmation.review.payload.get('continuation'):
+        if (not isinstance(confirmation, RecoveryConfirmation) or not confirmation.review.payload.get('continuation')
+                or confirmation.review.payload.get('completion')):
             raise ProductionError('A separate typed partial-recovery continuation is required.')
         source = source_for_service(self)
         if confirmation.review.payload['continuation'] != source:
@@ -372,8 +403,127 @@ class ArrayRecoveryService:
                             not self._same_attachment(a['proof'], final['member_proof'].get(a['slot'])) for a in r['actions']):
                         raise ProductionError('A proven attachment changed during final recovery verification.')
                     final['storage_jobs_quiet'] = True
+                r['last_observation'] = final
+                if final['status'] == 'ACCESS REQUIRED':
+                    raise ProductionError('Existing volume is healthy but has no drive letter; review restoring access.')
                 if final['status'] != 'RECOVERED' or final['source'] != approved['source'] or final['boot_time'] != approved['boot_time']:
                     raise ProductionError('Existing pool/mirror/NTFS could not be proven after attachment.')
+                r.update(status='RECOVERED', result=final, updated_at=now())
+                StateFile(self.path).commit(state)
+                return json.loads(json.dumps(r))
+            except BaseException as error:
+                if started:
+                    state['recovery'].update(status='RECOVERY REQUIRED', exception=str(error), updated_at=now())
+                    StateFile(self.path).commit(state)
+                raise
+            finally:
+                runner.close()
+
+    def _completion_source(self):
+        from usb_array_manager.services.recovery_completion import completion_source
+        journal = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json').summary()
+        source = completion_source(self.load()['recovery'], journal['operations'], self.deployment.store.load()['deployment'])
+        permitted = set(source['pending_operation_ids']) | {operation_metadata()['operation_id']}
+        if any(r['operation_id'] not in permitted for r in journal['pending']):
+            raise ProductionError('An unrelated incomplete mutation blocks access restoration.')
+        return source
+
+    @staticmethod
+    def _check_completion(observed, source):
+        if (observed['status'] not in {'RECOVERED', 'ACCESS REQUIRED'} or observed['blockers']
+                or observed['source'] != source['source'] or observed['boot_time'] != source['boot_time']
+                or set(observed['member_proof']) != {'1','2','3','4'}
+                or any(not ArrayRecoveryService._same_attachment(p, observed['member_proof'].get(s))
+                       for s, p in source['preserved'].items())):
+            raise ProductionError('All four verified original attachments and healthy existing volume are required.')
+
+    @staticmethod
+    def _access_binding(access):
+        return {k: v for k, v in access.items() if k != 'live'}
+
+    @logged_operation
+    def review_access(self, log=lambda _: None):
+        from usb_array_manager.services.recovery_volume_access import access_snapshot
+        with self.preparation.store.exclusive():
+            source = self._completion_source()
+            runner = self.deployment.runner_factory()
+            try:
+                observed = self._observe(runner, source)
+                self._check_completion(observed, source)
+                d = dict(self.deployment.store.load()['deployment'], member_proof=observed['member_proof'])
+                access = access_snapshot(runner, observed['backend_plan'], d, live=observed['live'])
+                if not access['available'] or runner.no_storage_jobs() is not True:
+                    raise ProductionError('The original access letter is occupied or storage jobs are not quiet.')
+                observed.update(completion=source, volume_access=access)
+                observed['binding'] = self._binding(observed)
+                return RecoveryReview(json.dumps(observed, sort_keys=True))
+            finally:
+                runner.close()
+
+    @logged_operation
+    @controlled_mutation
+    def restore_access(self, confirmation, log=lambda _: None):
+        from usb_array_manager.services.recovery_volume_access import access_snapshot, restore_letter
+        if not isinstance(confirmation, RecoveryConfirmation) or not confirmation.review.payload.get('completion'):
+            raise ProductionError('Separate existing-volume access confirmation is required.')
+        confirmation.check()
+        approved = confirmation.review.payload
+        with self.preparation.store.exclusive():
+            source = self._completion_source()
+            if source != approved['completion']:
+                raise ProductionError('Access restoration source changed after review.')
+            runner = self.deployment.runner_factory()
+            state = self.load()
+            started = False
+            try:
+                observed = self._observe(runner, source)
+                self._check_completion(observed, source)
+                if self._binding(observed) != approved['binding'] or self._binding(approved) != approved['binding']:
+                    raise ProductionError('Existing volume identity, boot, topology or state changed after access review.')
+                d = dict(self.deployment.store.load()['deployment'], member_proof=observed['member_proof'])
+                access = access_snapshot(runner, observed['backend_plan'], d, live=observed['live'])
+                if self._access_binding(access) != self._access_binding(approved['volume_access']) or not access['available']:
+                    raise ProductionError('Reviewed access letter changed or became occupied.')
+                if self.preparation.elevated() is not True or runner.no_storage_jobs() is not True:
+                    raise ProductionError('Administrator rights and quiet storage jobs are required to restore access.')
+                r = dict(operation_metadata(), status='MUTATING', source=approved['source'], authorized=approved,
+                         completed_from=source, previous_recovery=json.loads(json.dumps(state['recovery'])),
+                         deployment_snapshot=self.deployment.store.load()['deployment'], actions=[], updated_at=now())
+                state['recovery'] = r
+                StateFile(self.path).commit(state)
+                started = True
+                fresh = self._observe(runner, source)
+                self._check_completion(fresh, source)
+                if fresh['recovery_revision'] != state._revision or fresh['backend_plan'] != approved['backend_plan']:
+                    raise ProductionError('Recovery state or topology changed before access intent.')
+                pending = not access['current_letter']
+                if pending:
+                    fresh_access = access_snapshot(runner, fresh['backend_plan'], d, live=fresh['live'])
+                    if self._access_binding(fresh_access) != self._access_binding(access):
+                        raise ProductionError('Access letter changed immediately before intent.')
+                    mutation_step('RESTORE_EXISTING_VOLUME_LETTER_' + access['target_letter'], fresh)
+                    again = self._observe(runner, source)
+                    if (self._binding(again) != self._binding(fresh) or runner.no_storage_jobs() is not True
+                            or again['live']['volume']['letter'] != fresh['live']['volume']['letter']):
+                        raise ProductionError('Existing-volume proof changed immediately before restoring its letter.')
+                    log('Restoring ' + access['target_letter'] + ': to the exact existing NTFS volume; no attachment or formatting.')
+                    restored = restore_letter(runner, approved['backend_plan'], d, access['target_letter'])
+                    if not isinstance(restored, dict) or restored.get('changed') is not True:
+                        raise ProductionError('An intervening access change cannot be adopted as this operation.')
+                final = self._observe(runner, source)
+                self._check_completion(final, source)
+                if (final['status'] != 'RECOVERED' or runner.no_storage_jobs() is not True
+                        or final['backend_plan'] != approved['backend_plan'] or final['recovery_revision'] != state._revision):
+                    raise ProductionError('The existing mounted healthy array is still unproven after restoring access.')
+                verify_observation(final['backend_plan'], d, final['live'], 'FINAL_VERIFIED')
+                if final['live']['volume']['letter'].upper() != access['target_letter'].upper():
+                    raise ProductionError('Windows did not expose the exact reviewed volume letter.')
+                final['storage_jobs_quiet'] = True
+                if pending:
+                    command_result = dict(letter=access['target_letter'], volume_id=approved['identities']['volume_id'])
+                    r['actions'].append(dict(command_result, proof=final['live']))
+                    StateFile(self.path).commit(state)
+                    mutation_result(command_result, final['live'])
                 r.update(status='RECOVERED', result=final, updated_at=now())
                 StateFile(self.path).commit(state)
                 return json.loads(json.dumps(r))

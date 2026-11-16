@@ -149,7 +149,7 @@ def _identifier(value):
     }
 
 
-def verify_observation(plan, state, observed, stage):
+def verify_observation(plan, state, observed, stage, *, require_drive_letter=True):
     """Check live associations and actual geometry at every stage boundary."""
     ids = state["identities"]
     expected = {token(m["virtual_identity"]["physical_unique_id"]) for m in plan["members"].values()}
@@ -238,7 +238,8 @@ def verify_observation(plan, state, observed, stage):
         or not part["size"] - ALIGNMENT <= volume["size"] <= part["size"]
         or not isinstance(volume.get("free"), int) or not 0 <= volume["free"] <= volume["size"]
         or not isinstance(volume.get("letter"), str)
-        or re.fullmatch("[A-Za-z]", volume["letter"]) is None
+        or (re.fullmatch("[A-Za-z]", volume["letter"]) is None
+            and (require_drive_letter or volume["letter"] != ""))
     ):
         raise DeploymentError("The final healthy mounted NTFS volume is unproven.")
 

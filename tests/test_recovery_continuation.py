@@ -121,6 +121,9 @@ class RecoveryContinuationTests(unittest.TestCase):
         c=self.confirmation();before=list(self.runner.mutations)
         with self.assertRaises(ProductionError):self.service.recover(c)
         with self.assertRaises(ProductionError):self.service.continue_recovery(RecoveryConfirmation(c.review,'YES'))
+        mixed=c.review.payload;mixed['completion']={'unexpected':True}
+        access=type(c.review)(json.dumps(mixed))
+        with self.assertRaises(ProductionError):self.service.continue_recovery(RecoveryConfirmation(access,access.phrase))
         self.assertEqual(self.runner.mutations,before)
 
     def test_uncertain_last_attach_stays_pending_without_retry(self):

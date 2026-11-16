@@ -17,6 +17,10 @@ class RecoveryDialog(DeploymentDialog):
             self.setWindowTitle('Authorize verified partial recovery continuation')
             self.acknowledge.setText('I authorize only the remaining original members. Windows may resume its existing background synchronization; no repair command is issued.')
             self.execute.setText('Attach remaining original members')
+        if review.payload.get('completion'):
+            self.setWindowTitle('Authorize access to the exact existing volume')
+            self.acknowledge.setText('I authorize restoring the reviewed free drive letter to the exact existing NTFS volume. No member is attached, recreated, formatted or repaired.')
+            self.execute.setText('Restore existing volume access')
 
     def confirmation(self):
         if not self.acknowledge.isChecked():
@@ -31,6 +35,7 @@ class RecoveryPage(QWidget):
     review_requested = Signal()
     disconnect_requested = Signal()
     continue_requested = Signal()
+    access_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -45,14 +50,18 @@ class RecoveryPage(QWidget):
         self.review_button = QPushButton('Review reattaching exact existing members…')
         self.disconnect_button = QPushButton('Prepare safe disconnect (read-only; no detach)')
         self.continue_button = QPushButton('Review continuing verified partial recovery…')
+        self.access_button = QPushButton('Review restoring access to verified existing volume…')
         for button, signal in ((self.inspect_button, self.inspect_requested), (self.review_button, self.review_requested),
                                (self.disconnect_button, self.disconnect_requested)):
             button.clicked.connect(signal.emit)
             layout.addWidget(button)
         self.continue_button.clicked.connect(self.continue_requested.emit)
         layout.addWidget(self.continue_button)
+        self.access_button.clicked.connect(self.access_requested.emit)
+        layout.addWidget(self.access_button)
         self.ready = False
         self.continuation_ready = False
+        self.access_ready = False
         self.set_busy(False)
 
     def set_busy(self, busy):
@@ -60,10 +69,12 @@ class RecoveryPage(QWidget):
         self.disconnect_button.setEnabled(not busy)
         self.review_button.setEnabled(not busy and self.ready)
         self.continue_button.setEnabled(not busy and self.continuation_ready)
+        self.access_button.setEnabled(not busy and self.access_ready)
 
     def set_result(self, result):
         self.ready = result.get('status') == 'READY TO REATTACH' and not result.get('blockers')
         self.continuation_ready = result.get('continuation_ready') is True
+        self.access_ready = result.get('access_ready') is True
         lines = ['Last inspection: ' + result.get('status', 'RECOVERY REQUIRED')]
         if 'disconnect' in result:
             lines.insert(0, 'DISCONNECT PREPARATION ONLY — keep all USB members connected. No detach performed.')
@@ -82,6 +93,12 @@ class RecoveryPage(QWidget):
         lines.extend(result.get('blockers', []))
         if self.continuation_ready:
             lines.append('Verified prefix available. Review continuation for ONLY Slot(s) ' + ', '.join(result['continuation_remaining']))
+        if result.get('live') and volume.get('filesystem') == 'NTFS' and not volume.get('letter'):
+            lines.append('Existing NTFS volume has no drive letter; attachment is not needed.')
+        if self.access_ready:
+            lines.append('Next action: review access to the existing volume using ' + result['volume_access']['target_letter'] + ':')
+        elif result.get('access_blocker'):
+            lines.append('Access review: ' + result['access_blocker'])
         self.summary.setText('\n'.join(lines))
         self.details.setPlainText(json.dumps(result, indent=2, sort_keys=True))
         self.set_busy(False)
