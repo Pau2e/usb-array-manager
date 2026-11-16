@@ -107,6 +107,173 @@ class RecoveryWorkerUiTests(unittest.TestCase):
         self.service.review.return_value=self.review
         self.window._array_recovery_service=self.service
 
+    def test_completed_log_replay_rechecks_once_and_enables_attachment_without_manual_inspect(self):
+        page=self.window._backend_tab.array_recovery
+        self.service.recover_logs.return_value=dict(status='LOGS RECOVERED')
+        notifications=[];feedback=self.window._operation_feedback;finish=feedback.finish
+        def capture():
+            if feedback.active and feedback.notify:notifications.append(feedback.outcome)
+            return finish()
+        with patch.object(feedback,'finish',side_effect=capture):
+            self.window._start_deployment_worker('recovery_execute',self.service.recover_logs)
+            self.fixture.finish()
+        self.service.recover_logs.assert_called_once()
+        self.service.inspect.assert_called_once()
+        self.assertTrue(page.review_button.isEnabled())
+        self.assertIn('LOGS RECOVERED',page.outcome.text())
+        self.assertEqual(len(notifications),1)
+        self.assertIn('Review reattaching',notifications[0][1])
+        self.service.recover.assert_not_called();self.service.review.assert_not_called()
+        self.switch_tabs_rapidly();self.service.inspect.assert_called_once()
+
+    def test_stopped_attachment_rechecks_once_preserves_error_and_enables_only_continuation(self):
+        page=self.window._backend_tab.array_recovery
+        self.service.recover.side_effect=RuntimeError('Topology or storage jobs block recovery attachment.')
+        self.service.inspect.return_value=dict(status='RECOVERY REQUIRED',slots={},live=None,blockers=['pending'],
+            continuation_ready=True,continuation_remaining=['4'])
+        self.window._start_deployment_worker('recovery_execute',self.service.recover)
+        self.fixture.finish()
+        self.service.recover.assert_called_once();self.service.inspect.assert_called_once()
+        self.assertTrue(page.continue_button.isEnabled())
+        self.assertFalse(page.review_button.isEnabled());self.assertFalse(page.access_button.isEnabled())
+        self.assertIn('Topology or storage jobs',page.outcome.text())
+        self.service.continue_recovery.assert_not_called();self.service.review_continuation.assert_not_called()
+        self.switch_tabs_rapidly();self.service.inspect.assert_called_once()
+
+    def test_missing_letter_rechecks_once_and_offers_access_without_an_extra_click(self):
+        page=self.window._backend_tab.array_recovery
+        self.service.continue_recovery.side_effect=RuntimeError('Existing volume is healthy but has no drive letter; review restoring access.')
+        self.service.inspect.return_value=dict(status='RECOVERY REQUIRED',slots={},blockers=['pending'],
+            live=dict(volume=dict(filesystem='NTFS',health='Healthy',letter='')),
+            access_ready=True,volume_access=dict(target_letter='M'))
+        self.window._start_deployment_worker('recovery_execute',self.service.continue_recovery)
+        self.fixture.finish()
+        self.service.inspect.assert_called_once()
+        self.assertTrue(page.access_button.isEnabled());self.assertFalse(page.continue_button.isEnabled())
+        self.assertIn('no drive letter',page.outcome.text())
+        self.service.restore_access.assert_not_called();self.service.review_access.assert_not_called()
+
+    def test_failed_followup_does_not_loop_or_leave_stale_action_buttons_enabled(self):
+        page=self.window._backend_tab.array_recovery
+        page.set_result(dict(status='READY TO REATTACH',slots={},blockers=[],live=None))
+        self.service.recover.return_value=dict(status='RECOVERED',result=dict(status='RECOVERED'))
+        self.service.inspect.side_effect=OSError('Observation unavailable')
+        self.window._start_deployment_worker('recovery_execute',self.service.recover)
+        self.fixture.finish()
+        self.service.inspect.assert_called_once();self.service.recover.assert_called_once()
+        self.assertTrue(page.inspect_button.isEnabled())
+        self.assertFalse(page.review_button.isEnabled());self.assertFalse(page.continue_button.isEnabled())
+        self.assertFalse(page.access_button.isEnabled());self.assertFalse(page.log_button.isEnabled())
+        self.assertIn('Automatic status check failed',page.outcome.text())
+        self.switch_tabs_rapidly();self.service.inspect.assert_called_once()
+
+    def test_followup_busy_gate_and_navigation_do_not_queue_or_dispatch_more_work(self):
+        import time
+        page=self.window._backend_tab.array_recovery;started=threading.Event();release=threading.Event()
+        def inspect(log):
+            started.set()
+            if not release.wait(10):raise AssertionError('Read-only refresh was not released')
+            return dict(status='RECOVERED',slots={},blockers=[],live=None)
+        self.service.inspect.side_effect=inspect
+        self.service.recover.return_value=dict(status='RECOVERED')
+        try:
+            self.window._start_deployment_worker('recovery_execute',self.service.recover)
+            deadline=time.monotonic()+10
+            while not started.is_set() and time.monotonic()<deadline:
+                self.fixture.fixture.app.processEvents();time.sleep(.001)
+            self.assertTrue(started.is_set())
+            self.assertFalse(page.inspect_button.isEnabled());self.assertFalse(page.review_button.isEnabled())
+            self.assertFalse(page.activity.isHidden())
+            self.switch_tabs_rapidly();self.window._start_array_recovery('inspect')
+            self.service.inspect.assert_called_once()
+        finally:release.set()
+        self.fixture.finish();self.assertTrue(page.activity.isHidden())
+        self.assertIn('RECOVERED',page.summary.text())
+        self.service.recover.assert_called_once();self.service.continue_recovery.assert_not_called()
+
+    def test_foreground_inventory_disables_inspect_until_it_can_really_start(self):
+        from usb_array_manager.ui.main_window import MainWindow
+        page=self.window._backend_tab.array_recovery
+        with patch('usb_array_manager.ui.main_window.DeviceScanThread'), patch.object(self.window,'_maybe_inspect_production'):
+            MainWindow.refresh_devices(self.window)
+            self.assertFalse(page.inspect_button.isEnabled())
+            self.assertFalse(page.disconnect_button.isEnabled())
+            self.assertIn('device inventory',page.activity.text())
+            page.inspect_button.click();self.window._start_array_recovery('inspect')
+            self.service.inspect.assert_not_called()
+            self.window._scan_finished()
+        self.assertTrue(page.inspect_button.isEnabled())
+        self.assertTrue(page.activity.isHidden())
+        self.service.inspect.assert_not_called()
+        page.inspect_button.click();self.fixture.finish()
+        self.service.inspect.assert_called_once()
+
+    def test_closing_after_execution_does_not_start_a_followup_worker(self):
+        self.service.recover.return_value=dict(status='RECOVERED')
+        self.window._start_deployment_worker('recovery_execute',self.service.recover)
+        self.window._closing=True
+        self.fixture.finish()
+        self.service.recover.assert_called_once();self.service.inspect.assert_not_called()
+
+    def test_real_service_flow_advances_from_one_inspect_through_separate_confirmations(self):
+        import test_array_recovery as recovery
+        from test_recovery_continuation import job,validate_attach_jobs
+        from usb_array_manager.services.array_recovery import RecoveryConfirmation
+        from usb_array_manager.services.storage_deployment import verify_observation
+        base=recovery.ArrayRecoveryTests();base.setUp();self.addCleanup(base.doCleanups)
+        domain=base.fixture.domain;runner=base.runner;service=base.service
+        self.window._slot_store=domain.slots
+        self.window._preparation_service=domain.preparation
+        self.window._production_service=domain.service
+        self.window._deployment_service=base.fixture.service
+        self.window._array_recovery_service=service
+        base.detached()
+        runner.no_storage_jobs=lambda:len(runner.native.attached)!=3
+        runner.recovery_attach_jobs=lambda p,i:(dict(mode='QUIET',jobs=[]) if runner.no_storage_jobs()
+                                               else validate_attach_jobs([job(p,i)],p,i))
+        letter=base.d['observed']['volume']['letter']
+        runner.change=lambda o:dict(o,volume=dict(o['volume'],letter=''))
+        def access(adapter,plan,deployment,*,live=None):
+            live=runner.snapshot(plan,deployment) if live is None else live
+            verify_observation(plan,deployment,live,'FINAL_VERIFIED',require_drive_letter=False)
+            current=live['volume']['letter']
+            return dict(preferred_letter=letter,current_letter=current,target_letter=current or letter,
+                        letter_occupant=[],available=True,live=live)
+        def restore(adapter,plan,deployment,target):
+            runner.mutations.append('RESTORE_LETTER_'+target)
+            runner.change=lambda o:dict(o,volume=dict(o['volume'],letter=target))
+            return dict(changed=True)
+        page=self.window._backend_tab.array_recovery
+        self.window._backend_tab.workflow_tabs.setCurrentWidget(page)
+        with (
+            patch('usb_array_manager.services.recovery_volume_access.access_snapshot',side_effect=access),
+            patch('usb_array_manager.services.recovery_volume_access.restore_letter',side_effect=restore),
+            patch('usb_array_manager.services.array_recovery.time.sleep'),
+            patch('usb_array_manager.ui.array_recovery.RecoveryDialog') as dialog,
+        ):
+            dialog.return_value.exec.return_value=QDialog.DialogCode.Accepted
+            def confirm():
+                review=dialog.call_args.args[0]
+                return RecoveryConfirmation(review,review.phrase)
+            dialog.return_value.confirmation.side_effect=confirm
+            page.inspect_button.click();self.fixture.finish()
+            self.assertTrue(page.review_button.isEnabled())
+            self.assertEqual(runner.mutations,base.original_mutations)
+            page.review_button.click();self.fixture.finish()
+            self.assertEqual(runner.mutations[len(base.original_mutations):],['ATTACH_SLOT_1','ATTACH_SLOT_2','ATTACH_SLOT_3'])
+            self.assertTrue(page.continue_button.isEnabled());self.assertFalse(page.access_button.isEnabled())
+            page.continue_button.click();self.fixture.finish()
+            self.assertTrue(page.access_button.isEnabled());self.assertFalse(page.continue_button.isEnabled())
+            self.assertIn('no drive letter',page.outcome.text())
+            page.access_button.click();self.fixture.finish()
+        self.assertIn('Last inspection: RECOVERED',page.summary.text())
+        self.assertIn(letter+':',page.summary.text())
+        self.assertFalse(page.review_button.isEnabled());self.assertFalse(page.access_button.isEnabled())
+        self.assertEqual(dialog.return_value.exec.call_count,3)
+        self.assertEqual(runner.mutations[len(base.original_mutations):],
+                         ['ATTACH_SLOT_1','ATTACH_SLOT_2','ATTACH_SLOT_3','ATTACH_SLOT_4','RESTORE_LETTER_'+letter])
+        self.assertEqual(base.fixture.journal.summary()['status'],'CLEAR')
+
     def test_log_copy_preparation_and_confirmation_dispatch_only_log_service(self):
         from usb_array_manager.services.array_log_recovery import ArrayLogReview
         from usb_array_manager.services.deployment_log_recovery import LogRecoveryConfirmation
@@ -138,12 +305,14 @@ class RecoveryWorkerUiTests(unittest.TestCase):
         self.window._start_array_recovery('inspect')
         self.fixture.finish()
         self.service.inspect.assert_called_once()
+        self.assertIn('Review reattaching',self.window._operation_feedback.outcome[1])
         with patch('usb_array_manager.ui.array_recovery.RecoveryDialog') as dialog:
             dialog.return_value.exec.return_value=QDialog.DialogCode.Rejected
             page.review_button.click()
             self.fixture.finish()
         self.service.review.assert_called_once()
         self.service.recover.assert_not_called()
+        self.service.inspect.assert_called_once()
 
     def test_confirmed_continuation_dispatches_only_specialized_service(self):
         page=self.window._backend_tab.array_recovery
@@ -194,6 +363,7 @@ class RecoveryWorkerUiTests(unittest.TestCase):
         self.service.recover.assert_not_called()
         self.service.continue_recovery.assert_not_called()
         self.service.attach.assert_not_called()
+        self.service.inspect.assert_called_once()
 
     def test_cancelled_volume_access_review_does_not_dispatch_mutation(self):
         page=self.enable_access()
@@ -208,6 +378,7 @@ class RecoveryWorkerUiTests(unittest.TestCase):
         self.service.recover.assert_not_called()
         self.service.continue_recovery.assert_not_called()
         self.service.attach.assert_not_called()
+        self.service.inspect.assert_not_called()
 
     def switch_tabs_rapidly(self, count=20):
         tabs=self.window._backend_tab.workflow_tabs

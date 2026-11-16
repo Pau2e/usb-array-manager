@@ -299,6 +299,9 @@ class MainWindow(QMainWindow):
         self._together_thread: VhdxTogetherThread | None = None
         self._host_thread: HostPreparationThread | None = None
         self._production_thread = None
+        self._array_recovery_action = None
+        self._array_refresh_pending = False
+        self._array_refresh_outcome = None
         self._cleanup_thread = None
         self._cleanup_recheck_outcome = None
         self._cleanup_ui_reason = ""
@@ -521,6 +524,8 @@ class MainWindow(QMainWindow):
         if not background:
             self._backend_tab.host_preparation.set_scanning(True)
             self._backend_tab.storage_deployment.set_busy(True)
+            self._backend_tab.array_recovery.set_busy(True)
+            self._backend_tab.array_recovery.set_activity('Checking Windows device inventory. Recovery actions will be available when this finishes.')
             self._backend_tab.production_vhdx.set_busy(self._storage_job_active(), scanning=True)
         self._scan_thread.start()
 
@@ -1406,6 +1411,11 @@ class MainWindow(QMainWindow):
         self._pending_deployment_review = None
         page = self._backend_tab.storage_deployment
         self._recovery_worker_active = action.startswith('recovery_')
+        self._array_recovery_action = action if self._recovery_worker_active else None
+        if self._recovery_worker_active and action != 'recovery_refresh':
+            self._array_refresh_outcome = None
+            self._array_refresh_pending = False
+            self._backend_tab.array_recovery.set_outcome('')
         thread = ProductionWorker("deployment-" + action, function, self)
         self._production_thread = thread
         thread.progress.connect(self._deployment_progress)
@@ -1416,6 +1426,7 @@ class MainWindow(QMainWindow):
         operation = {
             "finalization_review": "Storage Spaces finishing setup review",
             "finalize": "Storage Spaces finishing verified mirror setup",
+            "recovery_refresh": "Updating existing array status",
         }.get(action, "Storage Spaces " + action)
         self._operation_feedback.begin(operation)
         if action in {"finalization_review", "finalize"}:
@@ -1425,6 +1436,10 @@ class MainWindow(QMainWindow):
             )
         else:
             page.progress.setText("Starting " + action + "…")
+        if action == 'recovery_refresh':
+            self._backend_tab.array_recovery.set_activity(
+                'Checking current status and the next action automatically. No recovery action is being performed.'
+            )
         try:
             thread.start()
         except Exception as error:
@@ -1435,17 +1450,39 @@ class MainWindow(QMainWindow):
         message = report.get("message", "") if isinstance(report, dict) else str(report)
         self._backend_tab.storage_deployment.progress.setText(message)
         self._operation_feedback.update(message)
+        if getattr(self, '_recovery_worker_active', False):
+            self._backend_tab.array_recovery.set_activity(message)
         self._log("Storage deployment", message)
 
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
         if action.startswith('recovery_'):
+            recovery_page = self._backend_tab.array_recovery
+            if action == 'recovery_execute':
+                self._array_refresh_pending = True
+                self._array_refresh_outcome = 'Previous operation result: ' + result['status']
+                recovery_page.set_outcome(self._array_refresh_outcome)
+                self._operation_feedback.notify = False
+                self._operation_feedback.result(
+                    result['status'] in {'RECOVERED', 'LOGS RECOVERED'},
+                    'Checking current status and next action…',
+                )
+                return
             reviewing = action in {'recovery_review', 'recovery_continue_review', 'recovery_access_review','recovery_log_review'}
             self._pending_array_recovery_review = result if reviewing else None
             if not reviewing:
-                self._backend_tab.array_recovery.set_result(result.get('result', result))
+                recovery_page.set_result(result.get('result', result))
+                recovery_page.set_busy(True)
+            if action == 'recovery_refresh':
+                recovery_page.set_outcome(self._array_refresh_outcome or '')
+                message = result['status'] + '. ' + recovery_page.next_action()
+                self._operation_feedback.result(result['status'] in {'RECOVERED', 'READY TO REATTACH'}, message)
+                self._log('Array recovery follow-up', message)
+                return
+            if reviewing:
+                self._operation_feedback.notify = False
             self._operation_feedback.result(reviewing or result['status'] in {'RECOVERED','READY TO REATTACH','LOGS RECOVERED'},
-                                            'Recovery review ready' if reviewing else result['status'])
+                                            'Recovery review ready' if reviewing else result['status'] + '. ' + recovery_page.next_action())
             return
         if action in {"review", "continue_review", "revision_review", "finalization_review", "reattach_review", "attachment_resume_review", "log_recovery_review"}:
             self._pending_deployment_review = result
@@ -1501,7 +1538,18 @@ class MainWindow(QMainWindow):
     def _deployment_failed(self, message):
         if getattr(self, '_recovery_worker_active', False):
             self._pending_array_recovery_review = None
-            self._backend_tab.array_recovery.set_result(dict(status='RECOVERY REQUIRED', slots={}, blockers=[message]))
+            page = self._backend_tab.array_recovery
+            if self._array_recovery_action == 'recovery_execute':
+                self._array_refresh_pending = True
+                self._array_refresh_outcome = 'Previous operation stopped: ' + message
+                page.set_outcome(self._array_refresh_outcome)
+                page.set_busy(True)
+                self._operation_feedback.notify = False
+            else:
+                page.set_result(dict(status='RECOVERY REQUIRED', slots={}, blockers=[message]))
+                page.set_busy(True)
+                if self._array_recovery_action == 'recovery_refresh':
+                    page.set_outcome((self._array_refresh_outcome or '') + '\nAutomatic status check failed. Use Inspect existing array to retry.')
             self._operation_feedback.result(False, message)
             self._log('Array recovery failed', message)
             return
@@ -1528,6 +1576,15 @@ class MainWindow(QMainWindow):
         if thread:
             thread.deleteLater()
         self._operation_feedback.finish()
+        if self._array_refresh_pending and not self._closing:
+            # Only an explicit recovery execution queues this one read-only check.
+            # Refresh, navigation and cancelled reviews never queue another worker.
+            self._array_refresh_pending = False
+            self._start_deployment_worker('recovery_refresh', self._array_recovery_service.inspect)
+            if self._production_thread is None:
+                self._backend_tab.array_recovery.set_outcome('Automatic status check could not start. Use Inspect existing array when the current scan finishes.')
+                self._set_storage_controls_busy(False)
+            return
         review, self._pending_deployment_review = self._pending_deployment_review, None
         if review is not None and not self._closing:
             self._production_review_active = True
@@ -3041,6 +3098,7 @@ class MainWindow(QMainWindow):
         if not background:
             self._backend_tab.host_preparation.set_scanning(False)
             self._backend_tab.storage_deployment.set_busy(self._storage_job_active())
+            self._backend_tab.array_recovery.set_busy(self._storage_job_active())
             self._backend_tab.production_vhdx.set_busy(self._storage_job_active(), scanning=False)
         self._refresh_button.setEnabled(not self._storage_job_active())
         if thread is not None:

@@ -41,7 +41,15 @@ class RecoveryPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
-        self.summary = QLabel('Existing array recovery — inspect live identities first.')
+        self.activity = QLabel('')
+        self.activity.setWordWrap(True)
+        self.activity.hide()
+        layout.addWidget(self.activity)
+        self.outcome = QLabel('')
+        self.outcome.setWordWrap(True)
+        self.outcome.hide()
+        layout.addWidget(self.outcome)
+        self.summary = QLabel('Inspect once to choose a recovery step. After each confirmed operation, current status is checked automatically.')
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         self.details = QPlainTextEdit()
@@ -70,6 +78,9 @@ class RecoveryPage(QWidget):
         self.set_busy(False)
 
     def set_busy(self, busy):
+        self.activity.setVisible(busy)
+        if busy:
+            self.activity.setText('Operation running. Member statuses below are from the last inspection.')
         self.inspect_button.setEnabled(not busy)
         self.disconnect_button.setEnabled(not busy)
         self.review_button.setEnabled(not busy and self.ready)
@@ -77,7 +88,28 @@ class RecoveryPage(QWidget):
         self.access_button.setEnabled(not busy and self.access_ready)
         self.log_button.setEnabled(not busy and self.log_ready)
 
+    def set_activity(self, text):
+        self.activity.setText(text)
+
+    def set_outcome(self, text):
+        self.outcome.setText(text)
+        self.outcome.setVisible(bool(text))
+
+    def next_action(self):
+        if self.access_ready:
+            return 'Next: Review restoring access to verified existing volume.'
+        if self.continuation_ready:
+            return 'Next: Review continuing verified partial recovery.'
+        if self.log_ready:
+            return 'Next: Prepare VHDX log recovery (local copies only).'
+        if self.ready:
+            return 'Next: Review reattaching exact existing members.'
+        if 'RECOVERED' == getattr(self,'status',None):
+            return 'Existing array recovered; no recovery action needed.'
+        return 'Review the current blockers. No storage mutation is authorized.'
+
     def set_result(self, result):
+        self.status = result.get('status','RECOVERY REQUIRED')
         self.ready = result.get('status') == 'READY TO REATTACH' and not result.get('blockers')
         self.continuation_ready = result.get('continuation_ready') is True
         self.access_ready = result.get('access_ready') is True
@@ -94,9 +126,7 @@ class RecoveryPage(QWidget):
         lines.append('Pool: ' + pool.get('health', 'NOT PROVEN') + ' | Mirror: ' + mirror.get('health', 'NOT PROVEN'))
         lines.append('Final volume: ' + volume.get('filesystem', 'NOT PROVEN') + ' / ' + volume.get('health', 'NOT PROVEN')
                      + (' / ' + volume['letter'] + ':' if volume.get('letter') else ''))
-        lines.append('Next action: review existing-member reattachment.' if self.ready else
-                     'Next action: no attachment needed.' if result.get('status') == 'RECOVERED' else
-                     'Next action: review blockers; no mutation is authorized.')
+        lines.append(self.next_action())
         lines.extend(result.get('blockers', []))
         if self.continuation_ready:
             lines.append('Verified prefix available. Review continuation for ONLY Slot(s) ' + ', '.join(result['continuation_remaining']))
@@ -109,7 +139,7 @@ class RecoveryPage(QWidget):
         if self.log_ready:
             lines.append('Next action: prepare local reference/trial copies. Original VHDX log replay requires separate typed confirmation.')
         if result.get('status') == 'LOGS RECOVERED':
-            lines.append('VHDX logs prepared; inspect existing array before separately authorizing attachment.')
+            lines.append('VHDX logs prepared; attachment still requires a separate review and confirmation.')
         if result.get('log_recovery_blocker'):
             lines.append('VHDX log preparation: ' + result['log_recovery_blocker'])
         self.summary.setText('\n'.join(lines))

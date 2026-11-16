@@ -10,6 +10,13 @@ Detached original members require a separate reviewed, typed human confirmation.
 Recovery never creates or replaces an array, formats, repairs or deletes files.
 Interrupted operations remain blocked for human evidence reconciliation.
 
+Start with **Inspect existing array** once. After each confirmed recovery action
+finishes or stops, the application checks the current array read-only once and
+shows the next applicable review button. It retains the previous outcome above
+the new inspection. Each attachment, continuation, log replay and volume-access
+change still needs its own review and confirmation. Switching tabs starts no
+inspection. If the automatic check fails, retry Inspect explicitly.
+
 If Windows stops the first recovery before the last member because of its exact
 suspended mirror job, inspection can offer **Review continuing verified partial
 recovery…**. This preserves the verified prefix and requires a new typed
@@ -31,8 +38,9 @@ only)…**. It preserves byte-exact reference backups on the PC and tests Window
 log replay on separate disposable copies. Only after all four copy identities
 are verified can a distinct `RECOVER ARRAY VHDX LOGS` confirmation authorize
 replay on the original files. It does not attach members or recreate storage.
-Inspect and separately review existing-member attachment afterward. Partial or
-uncertain replay remains blocked; original files and recovery evidence are kept.
+The automatic status check then offers separately reviewed existing-member
+attachment. Partial or uncertain replay remains blocked; original files and
+recovery evidence are kept.
 
 Read-only commands: `usb-array-diagnostics recovery` and
 `usb-array-diagnostics disconnect-plan`. Safe disconnect is **preparation only**:
