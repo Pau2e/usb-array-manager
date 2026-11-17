@@ -25,6 +25,7 @@ CODE_FILES = (
     'mutation_receipts.py', 'array_recovery.py', 'recovery_completion.py',
     'recovery_continuation.py', 'recovery_volume_access.py', 'production_windows.py',
     'vhdx_write_target.py',
+    'mode_change_reconciliation.py',
 )
 
 
@@ -185,6 +186,17 @@ class StorageModeChangeService:
                 or code_hashes() != approved['code_hashes'] or digest(live) != approved['observed_digest']):
             raise ProductionError('Array, source state, storage jobs or mode-change plan changed after review.')
         return data, state, observed
+
+    @logged_operation
+    def review_reconciliation(self, log=lambda _: None):
+        from usb_array_manager.services.mode_change_reconciliation import ModeChangeReconciler
+        return ModeChangeReconciler(self).review(logged_callback('Old-array reconciliation review', log))
+
+    @logged_operation
+    @controlled_mutation
+    def reconcile(self, confirmation, log=lambda _: None):
+        from usb_array_manager.services.mode_change_reconciliation import ModeChangeReconciler
+        return ModeChangeReconciler(self).execute(confirmation, logged_callback('Old-array PC reconciliation', log))
 
     @logged_operation
     @controlled_mutation

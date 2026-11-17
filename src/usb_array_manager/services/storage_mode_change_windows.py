@@ -69,6 +69,7 @@ function AssertModeChangeImages($members) {
     }
 }
 function ExactModeChangeTarget {
+    param([switch]$LockedVolume)
     $members=@(Members $plan)
     if($members.Count -ne 4){throw 'Exactly four proven original members required'}
     AssertModeChangeImages $members
@@ -78,6 +79,20 @@ function ExactModeChangeTarget {
     $disk=ResolveDisk $plan $ids $virtual
     if([string]$disk.PartitionStyle -cne 'GPT'){throw 'Existing final disk is not GPT'}
     $part=ResolvePartition $disk $ids
+    if($LockedVolume){
+        if($null -eq $held -or $held.IsLocked -ne $true -or $held.VolumeId -cne $ids.volume_id){
+            throw 'Exact final-volume lock is required for a hidden locked volume'
+        }
+        # NTFS can disappear from Get-Volume after an exclusive lock or
+        # dismount. The native handle proves that exact prechecked volume;
+        # the disk and partition relationships must still be present and exact.
+        $volumes=@($part | Get-Volume)
+        if($volumes.Count -gt 1 -or ($volumes.Count -eq 1 -and
+           (Key $volumes[0].UniqueId) -cne (Key $ids.volume_id))){
+            throw 'Unexpected partition volume while the exact volume is locked'
+        }
+        return $virtual
+    }
     $volume=ResolveVolume $part $ids
     if([string]$volume.FileSystem -cne 'NTFS' -or
        [string]$volume.FileSystemLabel -cne [string]$plan.label -or
@@ -229,7 +244,7 @@ try {
     # The persisted REMOVE intent covers lock, flush, dismount, offlining and
     # removal. An interruption after offlining preserves the old offline object
     # for manual reconciliation; this command never brings it online or retries.
-    $target=ExactModeChangeTarget
+    $target=ExactModeChangeTarget -LockedVolume
     AssertModeChangeQuiet
     if($held.IsLocked -ne $true -or $held.VolumeId -cne $ids.volume_id){
         throw 'Final-volume exclusive lock was lost before offlining'

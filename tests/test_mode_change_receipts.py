@@ -6,7 +6,8 @@ import uuid
 
 import test_storage_deployment as deployment
 from usb_array_manager.services.mode_change_receipts import (
-    CODE_MODULES, OPERATION, REMAINING, proven_deployment_receipt, validate_mode_change_receipt,
+    CODE_MODULES, LEGACY_CODE_MODULES, LEGACY_CONTROLLER_HASHES, OPERATION, REMAINING,
+    proven_deployment_receipt, validate_mode_change_receipt,
 )
 from usb_array_manager.services.production_vhdx import ProductionError, digest
 from usb_array_manager.services.storage_layout import layout_for_mode
@@ -234,6 +235,7 @@ class ModeChangeReceiptTests(unittest.TestCase):
         result, operations = replacement(self.original, operations, self.runner, previous_recovery=previous)
         with self.assertRaises(ProductionError):
             validate_mode_change_receipt(result, operations)
+
         previous.update(status='RECOVERED', source=dict(deployment_digest=digest(self.original)))
         operations = copy.deepcopy(self.original_operations)
         operations['prior-recovery'] = dict(operation_id='prior-recovery', status='SUCCEEDED',
@@ -245,6 +247,23 @@ class ModeChangeReceiptTests(unittest.TestCase):
         result, operations = replacement(self.original, operations, self.runner, previous_recovery=previous)
         with self.assertRaises(ProductionError):
             validate_mode_change_receipt(result, operations)
+
+    def test_only_known_released_controller_accepts_historical_thirteen_file_binding(self):
+        for controller in sorted(LEGACY_CONTROLLER_HASHES) + ['a' * 64]:
+            with self.subTest(controller=controller):
+                result, operations = copy.deepcopy((self.result, self.operations))
+                auth = result['mode_change_authorization']
+                auth['code_hashes'] = {name: 'a' * 64 for name in LEGACY_CODE_MODULES}
+                auth['code_hashes']['storage_mode_change.py'] = controller
+                record = operations[result['operation_id']]
+                record['authorized_identity_snapshot']['review']['payload_json'] = json.dumps(auth)
+                record['steps'][0]['final_identity_proof'] = copy.deepcopy(auth)
+                refresh_terminal(result, operations)
+                if controller in LEGACY_CONTROLLER_HASHES:
+                    validate_mode_change_receipt(result, operations)
+                else:
+                    with self.assertRaises(ProductionError):
+                        validate_mode_change_receipt(result, operations)
 
     def test_final_state_and_io_result_must_both_be_verified(self):
         for status, io in (('RECOVERY REQUIRED', True), ('COMPLETE', False), ('COMPLETE', 1)):

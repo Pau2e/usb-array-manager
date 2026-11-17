@@ -24,6 +24,7 @@ $script:onLock=''; $script:openFailure=$false; $script:flushFailure=$false
 $script:dismountFailure=$false; $script:loseLock=$false; $script:foreignLock=$false
 $script:offlineFailure=$false; $script:offlineNoop=$false; $script:onClose=''
 $script:offlineChildrenMissing=$false
+$script:lockedVolumeHidden=$false; $script:missingVolumeBeforeLock=$false
 $script:memberDiskReads=0; $script:imageChange=''; $script:nativeChange=''; $script:missingImage=$false
 $script:memberAddresses=@{'1'='1';'2'='2';'3'='3';'4'='4'}
 $otherPools=@()
@@ -81,7 +82,11 @@ function Get-Partition {
 }
 function Get-Volume {
     param([Parameter(ValueFromPipeline=$true)]$InputObject)
-    process {if(-not $script:removed -or $script:remaining -ceq 'volume'){$vol}}
+    process {
+        if($script:missingVolumeBeforeLock){return}
+        if($script:lockedVolumeHidden -and $null -ne $script:held -and $script:held.IsLocked){return}
+        if(-not $script:removed -or $script:remaining -ceq 'volume'){$vol}
+    }
 }
 function Get-VirtualDiskSupportedSize {
     param([Parameter(ValueFromPipeline=$true)]$InputObject,$ResiliencySettingName)
@@ -321,6 +326,17 @@ foreach($s in @('1','2','3','4')){
         result = self.run_remove('$script:offlineChildrenMissing=$true')
         self.assertIsNone(result['error'], result)
         self.assertEqual(result['removes'], 1)
+
+    def test_exact_locked_ntfs_can_be_hidden_without_losing_volume_identity(self):
+        result = self.run_remove('$script:lockedVolumeHidden=$true')
+        self.assertIsNone(result['error'], result)
+        self.assertEqual((result['locks'], result['offlines'], result['removes']), (1, 1, 1))
+        result = self.run_remove('$script:lockedVolumeHidden=$true;$script:foreignLock=$true')
+        self.assertIsNotNone(result['error'], result)
+        self.assertEqual(result['removes'], 0)
+        result = self.run_remove('$script:missingVolumeBeforeLock=$true')
+        self.assertIsNotNone(result['error'], result)
+        self.assertEqual((result['locks'], result['removes']), (0, 0))
 
     def test_unrelated_existing_pool_is_observed_and_left_untouched(self):
         change = r"""

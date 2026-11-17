@@ -89,6 +89,17 @@ files or change layout in place. A busy volume, changed identity or unresolved
 history blocks execution. Partial failure preserves evidence and requires human
 review; no retry, rollback or pool recreation runs automatically.
 
+If a confirmed layout change stops at its first removal intent but the exact old
+array still exists, reopen the idle Administrator GUI and use **Review stopped
+layout change (keep old array)…**. This read-only review must prove all original
+members and the exact healthy old pool, virtual disk, partition and NTFS volume.
+Its separate unchecked acknowledgement and literal `Confirm` authorize updating
+PC records only. The failed receipt is retained and bound to a new reconciliation
+receipt. No storage command or new layout change follows automatically. After
+that completes, request **Review changing layout (erases array)…** separately if
+you still want to erase the old volume. Missing, offline, unhealthy or changed
+objects, active/unknown jobs and later replacement stages stay blocked.
+
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.
 

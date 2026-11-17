@@ -4,7 +4,35 @@
 
 **v0.8.5 — restart / reconnect recovery**
 
-### Current development checkpoint — 2026-11-17
+### Current development checkpoint — 2026-11-18
+
+The next human-confirmed layout change passed review but stopped during locked
+volume preparation with `Ambiguous or absent: partition volume`. Lock/dismount
+can hide the old Get-Volume row. The locked guard now accepts an absent row only
+while holding the exact native Volume GUID lock, with all original pool/member,
+Spaces disk and partition proofs retained. Normal pre-lock inspection still
+requires the original healthy NTFS volume; a conflicting visible row blocks.
+
+That failed attempt created a real pending initial removal intent. Do not reset
+the state or rerun removal automatically. A separate **Review stopped layout
+change (keep old array)…** workflow proves the entire exact healthy old array,
+then requires an unchecked PC-only acknowledgement and literal `Confirm` before
+restoring the original deployment object in PC records. The original failed
+receipt stays byte-for-byte intact; a new strictly validated receipt resolves it.
+There are no native storage writes in this reconciliation. Erasure needs another
+separate layout review and confirmation. Later, offline, missing, unhealthy,
+ambiguous or busy states remain blocked; failure/interruption remains pending.
+
+Read-only metadata validation of the real record finds 26 operations and one
+pending initial REMOVE intent, with unchanged top-level PC JSON. The development
+process is not elevated; the Administrator GUI must freshly prove the old live
+array before offering its PC-only final confirmation. Earlier CLEAR/25-operation
+checkpoints below describe the state before the human's failed confirmed attempt.
+Validation results for this patch are recorded in docs/v0.8.5-report.md.
+All 1411 distinct tests from all 106 test modules passed in six isolated Windows
+processes (298/198/275/241/163/236); all six exited successfully. Focused native,
+service, GUI and receipt checks, critical Ruff, compilation and whitespace checks
+also passed. Real Administrator storage acceptance remains a separate GUI test.
 
 A second human review exposed a pooled-provider assumption: Get-DiskImage |
 Get-Disk cannot resolve an underlying member that the pool exposes only as

@@ -18,11 +18,18 @@ NORMAL_DEPLOYMENTS = {'StorageDeploymentService.deploy', 'StorageDeploymentServi
                       'StorageDeploymentService.revise_deployment', 'StorageDeploymentService.finalize_deployment'}
 REMAINING = ('MIRROR_CREATED', 'DISK_INITIALIZED', 'PARTITION_CREATED', 'FORMAT_COMPLETED', 'IO_VERIFIED')
 HEX_DIGEST = re.compile('[0-9a-f]{64}')
-CODE_MODULES = ('storage_mode_change.py', 'mode_change_receipts.py', 'storage_mode_change_windows.py',
+LEGACY_CODE_MODULES = ('storage_mode_change.py', 'mode_change_receipts.py', 'storage_mode_change_windows.py',
                 'storage_layout.py', 'storage_deployment.py', 'storage_deployment_windows.py',
                 'mutation_receipts.py', 'array_recovery.py', 'recovery_completion.py',
                 'recovery_continuation.py', 'recovery_volume_access.py', 'production_windows.py',
                 'vhdx_write_target.py')
+CODE_MODULES = (*LEGACY_CODE_MODULES, 'mode_change_reconciliation.py')
+# Released pre-reconciliation controller, with either repository line ending.
+# Historical evidence is accepted; fresh dispatch still binds all current files.
+LEGACY_CONTROLLER_HASHES = {
+    '6fd4de849ec3226a69f05f8c7276d121cb82b4585dc82e757e99f0672da9192e',
+    'd24541adf6cd16223cf00d36135f2b94a12483ebcf5bbc600b904c525102fdc2',
+}
 
 
 def _require(condition, message):
@@ -152,7 +159,10 @@ def validate_mode_change_receipt(deployment, operations, seen=None):
                  and isinstance(auth['boot_time'], str) and bool(auth['boot_time'])
                  and isinstance(auth['observed_digest'], str)
                  and HEX_DIGEST.fullmatch(auth['observed_digest']) is not None
-                 and isinstance(auth['code_hashes'], dict) and set(auth['code_hashes']) == set(CODE_MODULES)
+                 and isinstance(auth['code_hashes'], dict) and (
+                     set(auth['code_hashes']) == set(CODE_MODULES) or (
+                         set(auth['code_hashes']) == set(LEGACY_CODE_MODULES)
+                         and auth['code_hashes'].get('storage_mode_change.py') in LEGACY_CONTROLLER_HASHES))
                  and all(isinstance(name, str) and bool(name) and isinstance(checksum, str)
                          and HEX_DIGEST.fullmatch(checksum) is not None
                          for name, checksum in auth['code_hashes'].items()),

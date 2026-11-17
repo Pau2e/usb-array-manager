@@ -105,6 +105,8 @@ class MutationJournal:
                 except (KeyError, TypeError, ValueError, RuntimeError) as error:
                     raise StateError("Source log recovery receipt/marker is untrusted.") from error
         resolved = resolved_continuations(operations)
+        from usb_array_manager.services.mode_change_reconciliation import resolved_reconciliations
+        resolved.update(resolved_reconciliations(operations))
         resolved.update(resolved_revisions(operations, log_marker=marker))
         from usb_array_manager.services.deployment_finalization import resolved_finalizations
         resolved.update(resolved_finalizations(operations, log_marker=marker))
@@ -140,6 +142,14 @@ class MutationJournal:
             if not any(r["operation_id"] == record["operation_id"] for r in pending):
                 pending.append(dict(record, evidence_error="Source recovery intent requires review of its original outcome."))
         for identifier, record in operations.items():
+            if record['operation_type'] == 'StorageModeChangeService.reconcile' and record['status'] == 'SUCCEEDED':
+                from usb_array_manager.services.mode_change_reconciliation import validate_reconciliation
+                try:
+                    source_id = validate_reconciliation(record, raw_operations)
+                    if resolved.get(source_id) != identifier:
+                        raise StateError('Conflicting PC reconciliation receipts.')
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                    pending.append(dict(record, evidence_error='Old-array PC reconciliation evidence is untrusted.'))
             if record['operation_type'] == 'StorageModeChangeService.change' and record['status'] == 'SUCCEEDED':
                 from usb_array_manager.services.mode_change_receipts import validate_mode_change_receipt
                 try:
@@ -352,6 +362,7 @@ def controlled_mutation(function):
             "ArrayRecoveryService.restore_access",
             "ArrayRecoveryService.recover_logs",
             "StorageModeChangeService.change",
+            "StorageModeChangeService.reconcile",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."

@@ -406,6 +406,7 @@ class MainWindow(QMainWindow):
         self._mode_change_service = StorageModeChangeService(self._deployment_service, recovery=self._array_recovery_service)
         self._pending_mode_change_review = None
         self._backend_tab.storage_deployment.mode_change_requested.connect(self._review_mode_change)
+        self._backend_tab.storage_deployment.mode_reconcile_requested.connect(self._review_mode_reconcile)
         self._backend_tab.array_recovery.inspect_requested.connect(lambda: self._start_array_recovery('inspect'))
         self._backend_tab.array_recovery.review_requested.connect(lambda: self._start_array_recovery('review'))
         self._backend_tab.array_recovery.disconnect_requested.connect(lambda: self._start_array_recovery('disconnect'))
@@ -1417,8 +1418,10 @@ class MainWindow(QMainWindow):
             self._start_deployment_worker('mode_change_review', lambda log: self._mode_change_service.review(log, mode=mode))
 
     def _confirm_mode_change(self, review):
-        from usb_array_manager.ui.storage_mode_change import ModeChangeDialog
-        dialog = ModeChangeDialog(review, self)
+        from usb_array_manager.ui.storage_mode_change import ModeChangeDialog, ModeReconcileDialog
+        from usb_array_manager.services.mode_change_reconciliation import ModeReconcileReview
+        reconciling = isinstance(review, ModeReconcileReview)
+        dialog = ModeReconcileDialog(review, self) if reconciling else ModeChangeDialog(review, self)
         try:
             confirmation = dialog.confirmation() if dialog.exec() == QDialog.DialogCode.Accepted else None
         finally:
@@ -1426,9 +1429,17 @@ class MainWindow(QMainWindow):
             self._production_review_active = False
             self._set_storage_controls_busy(False)
         if confirmation is not None and not self._closing:
-            self._start_deployment_worker('mode_change', lambda log: self._mode_change_service.change(confirmation, log))
+            execute = self._mode_change_service.reconcile if reconciling else self._mode_change_service.change
+            self._start_deployment_worker('mode_reconcile' if reconciling else 'mode_change', lambda log: execute(confirmation, log))
         else:
             self._backend_tab.storage_deployment.progress.setText('Layout-change confirmation cancelled. Existing array unchanged.')
+
+    def _review_mode_reconcile(self):
+        if self._storage_job_active() or self._closing or self._inventory_blocks_actions():
+            return
+        if not self._backend_tab.storage_deployment.mode_reconcile_button.isEnabled():
+            return
+        self._start_deployment_worker('mode_reconcile_review', self._mode_change_service.review_reconciliation)
 
     def _review_deployment_reattachment(self):
         self._open_storage_deployment()
@@ -1497,17 +1508,23 @@ class MainWindow(QMainWindow):
 
     def _deployment_completed(self, action, result):
         page = self._backend_tab.storage_deployment
-        if action == 'mode_change_review':
+        if action in {'mode_change_review', 'mode_reconcile_review'}:
             self._pending_mode_change_review = result
-            page.summary.setText('ERASE-AND-CREATE PLAN READY — awaiting human confirmation')
+            page.summary.setText('PC-ONLY RECONCILIATION READY — keep old array; awaiting human confirmation'
+                                 if action == 'mode_reconcile_review' else 'ERASE-AND-CREATE PLAN READY — awaiting human confirmation')
             page.details.setPlainText(result.describe())
             self._operation_feedback.notify = False
-            self._operation_feedback.result(True, 'Exact existing array and new layout reviewed; no storage changed.')
+            self._operation_feedback.result(True, 'Exact existing old array reviewed; PC records only; no storage changed.'
+                                            if action == 'mode_reconcile_review' else
+                                            'Exact existing array and new layout reviewed; no storage changed.')
             return
-        if action == 'mode_change':
+        if action in {'mode_change', 'mode_reconcile'}:
             self._array_refresh_pending = True
             self._array_refresh_outcome = 'Previous layout change result: ' + result['status']
             self._backend_tab.array_recovery.set_outcome(self._array_refresh_outcome)
+        if action == 'mode_reconcile':
+            result = dict(status='COMPLETE', recorded=result['restored_deployment'],
+                          live=result['observation']['live'], blockers=[])
         if action.startswith('recovery_'):
             recovery_page = self._backend_tab.array_recovery
             if action == 'recovery_execute':
@@ -1588,7 +1605,7 @@ class MainWindow(QMainWindow):
         self._operation_feedback.result(logs_recovered or attached or result["status"] in {"COMPLETE", "NOT DEPLOYED"}, page.progress.text())
 
     def _deployment_failed(self, message):
-        if getattr(self, '_deployment_action', None) == 'mode_change':
+        if getattr(self, '_deployment_action', None) in {'mode_change', 'mode_reconcile'}:
             self._array_refresh_pending = True
             self._array_refresh_outcome = 'Previous layout change error: ' + message
             self._backend_tab.array_recovery.set_outcome(self._array_refresh_outcome)

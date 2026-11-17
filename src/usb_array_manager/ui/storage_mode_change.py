@@ -62,6 +62,7 @@ class ModeChangeDialog(QDialog):
         self.resize(850, 680)
         layout = QVBoxLayout(self)
         warning = QLabel("ALL FILES ON THE LISTED ARRAY VOLUME WILL BE ERASED.")
+        self.warning = warning
         warning.setWordWrap(True)
         warning.setStyleSheet("color: #b00020; font-weight: 700;")
         layout.addWidget(warning)
@@ -97,3 +98,19 @@ class ModeChangeDialog(QDialog):
         from usb_array_manager.services.storage_mode_change import ModeChangeConfirmation
 
         return ModeChangeConfirmation(self.review, self.phrase.text())
+
+
+class ModeReconcileDialog(ModeChangeDialog):
+    def __init__(self, review, parent=None):
+        super().__init__(review, parent)
+        self.setWindowTitle('Confirm existing old array — PC records only')
+        self.warning.setText('KEEP THE EXISTING ARRAY. UPDATE PC RECORDS ONLY.')
+        self.warning.setStyleSheet('font-weight: 700;')
+        self.acknowledge.setText('I reviewed the exact old array and authorize reconciling PC records only.')
+        self.execute.setText('Reconcile PC records — keep existing array')
+
+    def confirmation(self):
+        if not self.acknowledge.isChecked() or self.phrase.text() != 'Confirm':
+            raise ValueError('PC-only acknowledgement and exact Confirm are required.')
+        from usb_array_manager.services.mode_change_reconciliation import ModeReconcileConfirmation
+        return ModeReconcileConfirmation(self.review, self.phrase.text())

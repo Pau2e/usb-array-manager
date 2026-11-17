@@ -215,6 +215,7 @@ class DeploymentPage(QWidget):
     attachment_resume_requested = Signal()
     log_recovery_requested = Signal()
     mode_change_requested = Signal()
+    mode_reconcile_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -241,6 +242,12 @@ class DeploymentPage(QWidget):
         self.mode_change_button.clicked.connect(self.mode_change_requested.emit)
         self.mode_change_button.setEnabled(False)
         layout.addWidget(self.mode_change_button)
+        self.mode_reconcile_button = QPushButton('Review stopped layout change (keep old array)…')
+        self.mode_reconcile_button.setToolTip('Read-only proof of the exact unchanged old array. PC-record reconciliation requires separate Confirm; no storage change.')
+        self.mode_reconcile_button.clicked.connect(self.mode_reconcile_requested.emit)
+        self.mode_reconcile_button.setVisible(False)
+        self.mode_reconcile_button.setEnabled(False)
+        layout.addWidget(self.mode_reconcile_button)
         self.mode_description = QLabel()
         self.mode_description.setWordWrap(True)
         layout.addWidget(self.mode_description)
@@ -299,6 +306,7 @@ class DeploymentPage(QWidget):
         self.finalizable = False
         self.pool_missing = False
         self.mode_change_available = False
+        self.mode_reconcile_available = False
         self._recorded_geometry = None
         self._recorded_layout = None
         self.mode_selector.currentIndexChanged.connect(self._mode_changed)
@@ -318,6 +326,7 @@ class DeploymentPage(QWidget):
         blocker = ("Recorded pool not discovered. Restore and revalidate the original attachments first."
                    if self.pool_missing else self.continuation_blocker)
         self.mode_change_button.setEnabled(not busy and self.mode_change_available and not blocker)
+        self.mode_reconcile_button.setEnabled(not busy and self.mode_reconcile_available)
         self.continue_button.setEnabled(not busy and self.continuable and not blocker)
         self.continue_button.setToolTip(blocker)
         self.revision_button.setEnabled(not busy and self.revisionable and not blocker)
@@ -405,6 +414,15 @@ class DeploymentPage(QWidget):
             and result["status"] in {"COMPLETE", "RECORDED COMPLETE — live inspection required"}
             and not result.get("blockers")
         )
+        self.mode_reconcile_available = bool(
+            recorded and recorded.get('status') == 'RECOVERY REQUIRED'
+            and recorded.get('stage') == 'PRECHECK'
+            and recorded.get('pending_stage') == 'REMOVE_EXISTING_VIRTUAL_DISK'
+            and isinstance(recorded.get('mode_change_authorization'), dict)
+            and isinstance(recorded.get('previous_deployment'), dict)
+            and recorded['previous_deployment'].get('status') == 'COMPLETE'
+        )
+        self.mode_reconcile_button.setVisible(self.mode_reconcile_available)
         self.revisionable = bool(
             recorded and recorded.get("status") == "RECOVERY REQUIRED"
             and self.selected_mode() == "Mirror"
