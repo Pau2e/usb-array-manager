@@ -1,10 +1,12 @@
-# USB Array Manager — Project State
+# USB Array Manager — Project history
+
+**Read checkpoints by date.** The 18 November handoff inspection recorded a 96 GiB Simple stripe and a CLEAR journal with 28 receipts and zero pending operations. The earlier initial removal intent below was subsequently reconciled. For the observed IDs, timestamps and supporting receipts, see [Hardware evidence](docs/claude-handoff/HARDWARE_EVIDENCE.md). Run the read-only diagnostics before making a decision about the live array.
 
 ## Current version
 
 **v0.8.5 — restart / reconnect recovery**
 
-### Current development checkpoint — 2026-11-18
+### Historical checkpoint — 2026-11-18, before live reconciliation
 
 The next human-confirmed layout change passed review but stopped during locked
 volume preparation with `Ambiguous or absent: partition volume`. Lock/dismount

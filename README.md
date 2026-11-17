@@ -1,11 +1,13 @@
 # USB Array Manager
 
+For the maintainer reading order and offline setup, open [START_HERE.md](docs/claude-handoff/START_HERE.md). The [hardware evidence](docs/claude-handoff/HARDWARE_EVIDENCE.md) identifies the generation observed on 18 November 2026.
+
 ## Version 0.8.5 — Restart / reconnect recovery
 
 Open **Backend / Deployment → Restart / reconnect recovery** to inspect the
 existing deployed array. Read-only discovery proves the original USB hosts,
-owned VHDXs and current native attachments, then verifies the same pool, mirror
-and NTFS volume. Changed disk numbers or display letters never choose a target.
+owned VHDXs and current native attachments, then verifies the same pool, virtual disk,
+recorded layout (Mirror or Simple), and final NTFS volume. Changed disk numbers or display letters never choose a target.
 Detached original members require a separate reviewed, typed human confirmation.
 Recovery never creates or replaces an array, formats, repairs or deletes files.
 Interrupted operations remain blocked for human evidence reconciliation.
