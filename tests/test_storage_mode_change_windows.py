@@ -4,14 +4,14 @@ import copy
 import json
 import re
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_recovery_volume_access as access_tests
 import test_storage_deployment_windows as native_tests
 from usb_array_manager.services.production_vhdx import ProductionError
 from usb_array_manager.services.production_windows import ps_quote
 from usb_array_manager.services.storage_mode_change_windows import (
-    MODE_CHANGE_HELPERS, REMOVE_EXISTING, VOLUME_LOCK_HELPERS, WindowsModeChangeRunner,
+    MODE_CHANGE_HELPERS, NATIVE_IMAGE_HELPERS, REMOVE_EXISTING, VOLUME_LOCK_HELPERS, WindowsModeChangeRunner,
 )
 from usb_array_manager.services.storage_deployment_windows import COMMON
 
@@ -24,7 +24,10 @@ $script:onLock=''; $script:openFailure=$false; $script:flushFailure=$false
 $script:dismountFailure=$false; $script:loseLock=$false; $script:foreignLock=$false
 $script:offlineFailure=$false; $script:offlineNoop=$false; $script:onClose=''
 $script:offlineChildrenMissing=$false
+$script:memberDiskReads=0; $script:imageChange=''; $script:nativeChange=''; $script:missingImage=$false
+$script:memberAddresses=@{'1'='1';'2'='2';'3'='3';'4'='4'}
 $otherPools=@()
+foreach($row in $physical){$row | Add-Member -MemberType NoteProperty -Name DeviceId -Value ([string]($row.UniqueId -replace '^member-',''))}
 $foreign=[pscustomobject]@{UniqueId='foreign-pool';FriendlyName='Unrelated';IsPrimordial=$false}
 $foreignPhysical=[pscustomobject]@{UniqueId='foreign-member'}
 $foreignVirtual=[pscustomobject]@{UniqueId='foreign-virtual'}
@@ -39,15 +42,27 @@ function Get-PhysicalDisk {
 function Get-DiskImage {
     param($ImagePath)
     $source=One @($plan.members.PSObject.Properties | Where-Object {$_.Value.path -ceq $ImagePath}) 'mock image'
-    [pscustomobject]@{Attached=$true; Slot=$source.Name}
+    if($script:missingImage){return}
+    $row=[pscustomobject]@{Attached=$true; Slot=$source.Name; ImagePath=$ImagePath;StorageType='VHDX'
+        DevicePath=('\\.\PhysicalDrive'+$script:memberAddresses[$source.Name])}
+    if($script:imageChange){Invoke-Expression $script:imageChange}
+    return $row
+}
+function ReadModeChangeImage($path) {
+    $source=One @($plan.members.PSObject.Properties | Where-Object {$_.Value.path -ceq $path}) 'mock native image'
+    $m=$source.Value
+    $row=[pscustomobject]@{path=$m.path;image_id=$m.expected_image_id;logical_bytes=$m.logical_bytes
+        file_volume=$m.ownership.file_key.volume_serial;file_index=$m.ownership.file_key.file_index
+        device_path=('\\.\PhysicalDrive'+$script:memberAddresses[$source.Name])}
+    if($script:nativeChange){Invoke-Expression $script:nativeChange}
+    return $row
 }
 function Get-Disk {
     param([Parameter(ValueFromPipeline=$true)]$InputObject)
     process {
         if($null -ne $InputObject -and $null -ne $InputObject.PSObject.Properties['Slot']){
-            $m=$plan.members.PSObject.Properties[$InputObject.Slot].Value
-            [pscustomobject]@{UniqueId=$m.virtual_identity.physical_unique_id;BusType='File Backed Virtual'
-                Size=$m.logical_bytes;IsSystem=$false;IsBoot=$false;IsOffline=$false;IsReadOnly=$false}
+            $script:memberDiskReads++
+            throw 'Pooled member is not exposed as MSFT_Disk'
         } elseif(-not $script:removed -or $script:remaining -ceq 'disk'){$disk}
     }
 }
@@ -122,6 +137,9 @@ def fixture(simple=False):
     _, plan, state, live = access_tests.fixture()
     for slot, member in plan['members'].items():
         member['path'] = 'mock-owned-slot-' + slot + '.vhdx'
+        member['expected_image_id'] = 'image-' + slot
+        member['ownership'] = dict(file_key=dict(volume_serial=1000, file_index=int(slot)))
+        state['member_proof'][slot].update(device_path=r'\\.\PhysicalDrive' + slot, physical_device_id=slot)
     if simple:
         plan['geometry'] = dict(resiliency='Simple', copies=1, columns=4, provisioning='Fixed')
         live['mirror'].update(resiliency='Simple', copies=1, columns=4, footprint=plan['size'])
@@ -145,6 +163,7 @@ class ModeChangeWindowsTests(unittest.TestCase):
 catch {$errorText=$_.Exception.Message}
 @{error=$errorText;result=$result;removes=$script:removes;locks=$script:locks
   flushes=$script:flushes;dismounts=$script:dismounts;closes=$script:closes;offlines=$script:offlines
+  member_disk_reads=$script:memberDiskReads
   other_pool_ids=@($otherPools | ForEach-Object {$_.UniqueId})} | ConvertTo-Json -Depth 15 -Compress
 """
         return self.run_ps(script)
@@ -172,6 +191,81 @@ catch {$errorText=$_.Exception.Message}
                 self.assertEqual(post['snapshot']['pool']['id'], 'pool')
                 self.assertEqual(post['snapshot']['pool']['virtual_ids'], [])
                 self.assertEqual(set(post['snapshot']['pool']['member_ids']), {'member-1', 'member-2', 'member-3', 'member-4'})
+
+    def test_pooled_members_with_no_msft_disk_row_use_native_and_physical_id_proof(self):
+        for inspect in (True, False):
+            with self.subTest(inspect=inspect):
+                result = self.run_remove(inspect=inspect)
+                self.assertIsNone(result['error'], result)
+                self.assertEqual(result['member_disk_reads'], 0)
+                self.assertEqual(result['removes'], 0 if inspect else 1)
+
+    def test_missing_or_conflicting_native_image_mapping_blocks_before_lock(self):
+        changes = ["$script:missingImage=$true"]
+        for change in ("$row.Attached=$false", "$row.DevicePath='foreign'", "$row.StorageType='ISO'",
+                       "$row.ImagePath='foreign-file'"):
+            changes.append('$script:imageChange=' + ps_quote(change))
+        for change in ("$row.path='foreign-file'", "$row.image_id='foreign-image'",
+                       "$row.file_index=999", "$row.file_volume=999", "$row.logical_bytes=1",
+                       "$row.device_path='foreign'", "$row.device_path=$null"):
+            changes.append('$script:nativeChange=' + ps_quote(change))
+        changes += ["$physical[0].DeviceId='999'", "$proof.'1'.physical_device_id='999'",
+                    "$proof.'1'.device_path='foreign'", "$physical[0].ObjectId='foreign'",
+                    "$physical[0].UniqueId='foreign'", "$physical[0].Size=1"]
+        for change in changes:
+            with self.subTest(change=change):
+                result = self.run_remove(change)
+                self.assertEqual((result['locks'], result['removes'], result['member_disk_reads']), (0, 0, 0), result)
+                self.assertIsNotNone(result['error'], result)
+
+    def test_renumbered_addresses_require_fresh_native_and_strong_id_proof(self):
+        fresh = r"""
+foreach($s in @('1','2','3','4')){
+    $address=[string](100+[int]$s)
+    $script:memberAddresses[$s]=$address
+    $physical[[int]$s-1].DeviceId=$address
+    $proof.PSObject.Properties[$s].Value.physical_device_id=$address
+    $proof.PSObject.Properties[$s].Value.device_path='\\.\PhysicalDrive'+$address
+}
+"""
+        result = self.run_remove(fresh)
+        self.assertIsNone(result['error'], result)
+        self.assertEqual((result['member_disk_reads'], result['removes']), (0, 1))
+        result = self.run_remove(fresh + "\n$physical[0].UniqueId='foreign'")
+        self.assertIsNotNone(result['error'], result)
+        self.assertEqual((result['locks'], result['removes']), (0, 0))
+
+    def test_mapping_change_after_lock_or_offline_blocks_removal(self):
+        for moment in ('onLock', 'onClose'):
+            for field in ('imageChange', 'nativeChange'):
+                change = "$script:" + field + "=" + ps_quote("$row.device_path='foreign'" if field == 'nativeChange'
+                                                             else "$row.DevicePath='foreign'")
+                result = self.run_remove('$script:' + moment + '=' + ps_quote(change))
+                with self.subTest(moment=moment, field=field):
+                    self.assertIsNotNone(result['error'], result)
+                    self.assertEqual(result['removes'], 0)
+
+    def test_wrapper_requires_fresh_existing_native_proof_before_either_query(self):
+        plan, state, _ = fixture()
+        runner = object.__new__(WindowsModeChangeRunner)
+        runner.prove_images = Mock(side_effect=ProductionError('Existing native proof failed'))
+        runner._query = Mock()
+        for endpoint in (runner.mode_change_snapshot, runner.remove_existing):
+            with self.subTest(endpoint=endpoint.__name__), self.assertRaises(ProductionError):
+                endpoint(plan, state)
+            runner.prove_images.assert_called_with(plan['members'], state['member_proof'])
+            runner._query.assert_not_called()
+
+    def test_pooled_mapping_preserves_large_ntfs_file_identity_exactly(self):
+        plan, state, live = fixture()
+        for slot, member in plan['members'].items():
+            member['ownership']['file_key'].update(volume_serial=4294967294,
+                                                  file_index=(1 << 56) + int(slot))
+        native = "$row.file_volume=[uint64]4294967294;$row.file_index=[uint64]72057594037927936+[uint64]$source.Name"
+        with patch(__name__ + '.fixture', return_value=(plan, state, live)):
+            result = self.run_remove('$script:nativeChange=' + ps_quote(native), inspect=True)
+        self.assertIsNone(result['error'], result)
+        self.assertEqual((result['member_disk_reads'], result['locks'], result['removes']), (0, 0, 0))
 
     def test_foreign_members_geometry_children_or_jobs_block_before_lock(self):
         changes = (
@@ -243,6 +337,7 @@ $plan.other_pools=@([pscustomobject]@{id='foreign-pool';name='Unrelated';member_
         plan, state, live = fixture()
         runner = object.__new__(WindowsModeChangeRunner)
         runner._query = Mock(return_value=live)
+        runner.prove_images = Mock()
         runner.mode_change_snapshot(plan, state)
         self.assertEqual(runner._query.call_args.kwargs, {})
         readonly = runner._query.call_args.args[0]
@@ -282,6 +377,7 @@ $mirror.FootprintOnPool=$plan.size
         self.assertEqual(len(state['identities']['volume_id']), 49)
         runner = object.__new__(WindowsModeChangeRunner)
         runner._query = Mock(return_value=live)
+        runner.prove_images = Mock()
         state['identities'].update(io_verified=True, io_sha256='ab' * 32)
         runner.mode_change_snapshot(plan, state)
         good = self.run_remove()['result']
@@ -316,6 +412,7 @@ try {
         original = copy.deepcopy(state)
         runner = object.__new__(WindowsModeChangeRunner)
         runner._query = Mock(return_value=live)
+        runner.prove_images = Mock()
         runner.mode_change_snapshot(plan, state)
         runner._query.assert_called_once()
         self.assertNotIn('mutation', runner._query.call_args.kwargs)
@@ -332,6 +429,7 @@ try {
                     canonical[:-2] + 'B=', '!' + canonical[1:], True, 32, None]
         runner = object.__new__(WindowsModeChangeRunner)
         runner._query = Mock(return_value=live)
+        runner.prove_images = Mock()
         for checksum in invalid:
             with self.subTest(checksum=checksum):
                 wrong = copy.deepcopy(state)
@@ -343,13 +441,16 @@ try {
                 runner._query.assert_not_called()
 
     def test_native_scripts_parse_and_lock_type_compiles_without_opening_a_volume(self):
-        script = COMMON + MODE_CHANGE_HELPERS + VOLUME_LOCK_HELPERS + REMOVE_EXISTING
+        script = COMMON + NATIVE_IMAGE_HELPERS + MODE_CHANGE_HELPERS + VOLUME_LOCK_HELPERS + REMOVE_EXISTING
         query = "$tokens=$null;$errors=$null\n[void][Management.Automation.Language.Parser]::ParseInput(" + ps_quote(script) + ",[ref]$tokens,[ref]$errors)\nConvertTo-Json -InputObject @($errors|ForEach-Object {$_.Message}) -Compress"
         self.assertEqual(self.run_ps(query), [])
         source = re.search("-TypeDefinition @'\n(.*?)\n'@", VOLUME_LOCK_HELPERS, re.S).group(1)
         compiled = self.run_ps('Add-Type -TypeDefinition ' + ps_quote(source)
                                + "\nConvertTo-Json -InputObject ([bool]('UsbArrayModeChange.VolumeLock' -as [type])) -Compress")
         self.assertIs(compiled, True)
+        native_compiled = self.run_ps(NATIVE_IMAGE_HELPERS
+                                      + "\nConvertTo-Json -InputObject ([bool]('UamWriteTarget' -as [type])) -Compress")
+        self.assertIs(native_compiled, True)
         self.assertIn('0x00090018', source)
         self.assertIn('0x00090020', source)
         self.assertEqual(REMOVE_EXISTING.count('Remove-VirtualDisk -InputObject'), 1)

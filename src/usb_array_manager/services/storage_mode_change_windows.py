@@ -14,6 +14,12 @@ from usb_array_manager.services.storage_deployment_windows import (
     COMMON, QUIET_JOBS_QUERY, WindowsDeploymentRunner,
 )
 from usb_array_manager.services.storage_layout import layout_for_plan
+from usb_array_manager.services.vhdx_write_target import NATIVE_SOURCE
+
+
+NATIVE_IMAGE_HELPERS = "\nif(-not ('UamWriteTarget' -as [type])) {\nAdd-Type -TypeDefinition @'\n" + NATIVE_SOURCE + "\n'@\n}\n" + r"""
+function ReadModeChangeImage($path) { [UamWriteTarget]::Read([string]$path) }
+"""
 
 
 MODE_CHANGE_HELPERS = r"""
@@ -31,15 +37,34 @@ function AssertModeChangeImages($members) {
         $physical=One @($members | Where-Object {
             (Key $_.UniqueId) -eq (Key $m.virtual_identity.physical_unique_id)
         }) 'mode-change member'
+        $live=$proof.PSObject.Properties[$source.Name].Value
+        $native=ReadModeChangeImage $m.path
         $image=One @(Get-DiskImage -ImagePath $m.path) 'existing production image'
-        $raw=One @($image | Get-Disk) 'existing image backing disk'
-        if($image.Attached -ne $true -or
-           (Key $raw.UniqueId) -ne (Key $physical.UniqueId) -or
-           ([string]$raw.BusType).Replace(' ','') -cne 'FileBackedVirtual' -or
-           [uint64]$raw.Size -ne [uint64]$m.logical_bytes -or
-           $raw.IsSystem -ne $false -or $raw.IsBoot -ne $false -or
-           $raw.IsOffline -ne $false -or $raw.IsReadOnly -ne $false){
+        # Pooled File Backed Virtual members need not expose MSFT_Disk rows.
+        # Select by the strong identities in Members; current addresses only
+        # corroborate the independently proven exact file/native relationship.
+        if($null -eq $live -or $null -eq $native -or $image.Attached -ne $true -or
+           [string]$image.StorageType -cnotin @('VHDX','3') -or
+           (Key $native.path) -cne (Key $m.path) -or
+           (Key $native.image_id) -cne (Key $m.expected_image_id) -or
+           $null -eq $native.file_volume -or $null -eq $native.file_index -or
+           [uint64]$native.file_volume -ne [uint64]$m.ownership.file_key.volume_serial -or
+           [uint64]$native.file_index -ne [uint64]$m.ownership.file_key.file_index -or
+           [uint64]$native.logical_bytes -ne [uint64]$m.logical_bytes -or
+           (Key $native.device_path) -cne (Key $live.device_path) -or
+           (Key $image.DevicePath) -cne (Key $native.device_path) -or
+           (Key $physical.DeviceId) -cne (Key $live.physical_device_id) -or
+           (Key $native.device_path) -cne (Key ('\\.\PhysicalDrive'+[string]$physical.DeviceId))){
             throw 'Immediate production-image/native attachment mapping changed'
+        }
+        $alias=ReadModeChangeImage $image.ImagePath
+        if($null -eq $alias -or (Key $alias.path) -cne (Key $native.path) -or
+           (Key $alias.image_id) -cne (Key $native.image_id) -or
+           [uint64]$alias.file_volume -ne [uint64]$native.file_volume -or
+           [uint64]$alias.file_index -ne [uint64]$native.file_index -or
+           [uint64]$alias.logical_bytes -ne [uint64]$native.logical_bytes -or
+           (Key $alias.device_path) -cne (Key $native.device_path)){
+            throw 'Existing production-image path alias is unproven'
         }
     }
 }
@@ -274,14 +299,16 @@ class WindowsModeChangeRunner(WindowsDeploymentRunner):
 
     def mode_change_snapshot(self, old_plan, old_state):
         self._validated_payload(old_plan, old_state)
-        result = self._query(COMMON + self._payload(old_plan, old_state) + MODE_CHANGE_HELPERS
+        self.prove_images(old_plan['members'], old_state.get('member_proof', {}))
+        result = self._query(COMMON + self._payload(old_plan, old_state) + NATIVE_IMAGE_HELPERS + MODE_CHANGE_HELPERS
                              + '\nModeChangeSnapshot | ConvertTo-Json -Depth 12 -Compress')
         verify_observation(old_plan, old_state, result, 'FINAL_VERIFIED', require_drive_letter=False)
         return result
 
     def remove_existing(self, old_plan, old_state):
         ids = self._validated_payload(old_plan, old_state)
-        result = self._query(COMMON + self._payload(old_plan, old_state) + MODE_CHANGE_HELPERS
+        self.prove_images(old_plan['members'], old_state.get('member_proof', {}))
+        result = self._query(COMMON + self._payload(old_plan, old_state) + NATIVE_IMAGE_HELPERS + MODE_CHANGE_HELPERS
                              + VOLUME_LOCK_HELPERS + REMOVE_EXISTING, mutation=True)
         lock = result.get('volume_lock') if isinstance(result, dict) else None
         if (not isinstance(result, dict) or result.get('old_objects_absent') is not True

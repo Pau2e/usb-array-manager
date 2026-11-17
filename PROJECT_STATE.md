@@ -6,6 +6,17 @@
 
 ### Current development checkpoint — 2026-11-17
 
+A second human review exposed a pooled-provider assumption: Get-DiskImage |
+Get-Disk cannot resolve an underlying member that the pool exposes only as
+PhysicalDisk. The mode-change boundary now reuses the existing pooled-safe
+prove_images check and the existing native VHDX reader for file identity, stable
+image ID, size and current physical path. PowerShell corroborates that mapping
+with Get-DiskImage and the uniquely proven PhysicalDisk, while retaining the
+final Spaces disk/partition/NTFS and protected-host checks. Member numbers never
+select the target. All 119 focused regression methods passed, including a pooled
+member mock that always rejects MSFT_Disk lookup. Details are in the report; no
+production attach, detach, offlining, removal or formatting ran during this fix.
+
 The first human mode-change review exposed an encoding compatibility defect:
 the original native IO_VERIFIED stage stores its SHA-256 as Base64, while the new
 native boundary accepted only hexadecimal. The boundary now accepts canonical
