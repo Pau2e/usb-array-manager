@@ -1,4 +1,5 @@
 """Existing-array removal uses disposable mocks; never dispatch real storage IO."""
+import base64
 import copy
 import json
 import re
@@ -300,6 +301,46 @@ $mirror.FootprintOnPool=$plan.size
             bad['identities'].pop(removed)
             with self.subTest(removed=removed), self.assertRaises(ProductionError):
                 runner.remove_existing(plan, bad)
+
+    def test_native_base64_sha256_complete_record_passes_review_and_removal_boundaries(self):
+        # Match the existing IO_VERIFIED producer, rather than inventing a hex-only record.
+        checksum = self.run_ps("""
+$hash=[Security.Cryptography.SHA256]::Create()
+try {
+    [Convert]::ToBase64String($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes('mode-change-regression'))) | ConvertTo-Json -Compress
+} finally {$hash.Dispose()}
+""")
+        self.assertEqual(len(base64.b64decode(checksum, validate=True)), 32)
+        plan, state, live = fixture()
+        state['identities'].update(io_verified=True, io_sha256=checksum)
+        original = copy.deepcopy(state)
+        runner = object.__new__(WindowsModeChangeRunner)
+        runner._query = Mock(return_value=live)
+        runner.mode_change_snapshot(plan, state)
+        runner._query.assert_called_once()
+        self.assertNotIn('mutation', runner._query.call_args.kwargs)
+        runner._query.return_value = self.run_remove()['result']
+        self.assertIs(runner.remove_existing(plan, state)['old_objects_absent'], True)
+        self.assertIs(runner._query.call_args.kwargs['mutation'], True)
+        self.assertEqual(state, original)
+
+    def test_invalid_base64_checksum_never_dispatches_a_native_query(self):
+        plan, state, live = fixture()
+        canonical = base64.b64encode(bytes(32)).decode('ascii')
+        invalid = [base64.b64encode(bytes(size)).decode('ascii') for size in (0, 16, 31, 33, 64)]
+        invalid += [canonical[:-1], canonical + '=', canonical + '\n', ' ' + canonical,
+                    canonical[:-2] + 'B=', '!' + canonical[1:], True, 32, None]
+        runner = object.__new__(WindowsModeChangeRunner)
+        runner._query = Mock(return_value=live)
+        for checksum in invalid:
+            with self.subTest(checksum=checksum):
+                wrong = copy.deepcopy(state)
+                wrong['identities'].update(io_verified=True, io_sha256=checksum)
+                with self.assertRaisesRegex(ProductionError, 'Recorded NTFS I/O proof is untrusted'):
+                    runner.mode_change_snapshot(plan, wrong)
+                with self.assertRaisesRegex(ProductionError, 'Recorded NTFS I/O proof is untrusted'):
+                    runner.remove_existing(plan, wrong)
+                runner._query.assert_not_called()
 
     def test_native_scripts_parse_and_lock_type_compiles_without_opening_a_volume(self):
         script = COMMON + MODE_CHANGE_HELPERS + VOLUME_LOCK_HELPERS + REMOVE_EXISTING

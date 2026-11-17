@@ -6,6 +6,18 @@
 
 ### Current development checkpoint — 2026-11-17
 
+The first human mode-change review exposed an encoding compatibility defect:
+the original native IO_VERIFIED stage stores its SHA-256 as Base64, while the new
+native boundary accepted only hexadecimal. The boundary now accepts canonical
+Base64 decoding to exactly 32 bytes and the existing 64-character hexadecimal
+form, preserving the recorded text and receipt hashes. Invalid lengths, types,
+characters, whitespace, padding and noncanonical padding bits remain blocked
+before native dispatch. The same real persisted record now passes this parser
+read-only; the PC journal remains CLEAR, 25 operations, zero pending, with
+unchanged JSON files. All 85 focused native/receipt/access/service/GUI regressions
+passed, as did critical Ruff, compilation and whitespace checks. Details are in
+docs/v0.8.5-report.md; the full-suite result below predates this narrow fix.
+
 The user expanded the approved scope to a separately confirmed layout change for
 an existing completed array. The original selector remains locked; a new
 **Review changing layout (erases array)…** button opens a target choice, exact

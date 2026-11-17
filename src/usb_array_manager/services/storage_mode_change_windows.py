@@ -4,6 +4,8 @@ Only the separately confirmed service may invoke removal. Inspection never opens
 the NTFS volume for writing or obtains a lock. There is no retry, force, pool
 removal, production-file deletion or native member-detach fallback.
 """
+import base64
+import binascii
 import re
 
 from usb_array_manager.services.production_vhdx import ProductionError, token
@@ -239,6 +241,21 @@ $after=Snapshot $plan $emptyIds
 """
 
 
+def _valid_io_sha256(value):
+    """Read historic evidence without rewriting its native Base64 representation."""
+    if type(value) is not str:
+        return False
+    if re.fullmatch('[0-9a-fA-F]{64}', value):
+        return True
+    if len(value) != 44:
+        return False
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    return len(raw) == 32 and base64.b64encode(raw).decode('ascii') == value
+
+
 class WindowsModeChangeRunner(WindowsDeploymentRunner):
     @staticmethod
     def _validated_payload(plan, state):
@@ -249,11 +266,10 @@ class WindowsModeChangeRunner(WindowsDeploymentRunner):
         if (not isinstance(ids, dict)
                 or set(ids) not in (required, required | io_fields)
                 or any(type(ids[key]) is not str or not ids[key].strip() for key in required)
-                or (io_fields <= ids.keys() and (
-                    ids['io_verified'] is not True or type(ids['io_sha256']) is not str
-                    or not re.fullmatch('[0-9a-fA-F]{64}', ids['io_sha256'])))
                 or not re.fullmatch(r'\\\\\?\\Volume\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}\\', ids['volume_id'])):
             raise ProductionError('Exact existing pool, virtual disk and Volume GUID identities are required.')
+        if io_fields <= ids.keys() and (ids['io_verified'] is not True or not _valid_io_sha256(ids['io_sha256'])):
+            raise ProductionError('Recorded NTFS I/O proof is untrusted: verified=True and a valid 32-byte SHA-256 digest are required.')
         return ids
 
     def mode_change_snapshot(self, old_plan, old_state):
