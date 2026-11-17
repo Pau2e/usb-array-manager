@@ -20,7 +20,7 @@ def job(plan, identities):
 
 class JobPolicyTests(unittest.TestCase):
     def test_native_job_associations_are_readonly_and_global_gate_is_preserved(self):
-        plan=dict(mirror_name='known-mirror'); ids=dict(pool_id='pool',mirror_id='mirror')
+        plan=dict(mirror_name='known-mirror',geometry=dict(resiliency='Mirror',copies=2,columns=2,provisioning='Fixed')); ids=dict(pool_id='pool',mirror_id='mirror')
         runner=object.__new__(WindowsDeploymentRunner)
         runner.no_storage_jobs=Mock(return_value=True)
         runner._query=Mock(return_value=[job(plan,ids)])
@@ -37,7 +37,7 @@ class JobPolicyTests(unittest.TestCase):
         self.assertIs(runner.no_storage_jobs(),False)
 
     def test_only_exact_associated_suspended_job_can_authorize_original_attachment(self):
-        plan=dict(mirror_name='known-mirror'); ids=dict(pool_id='pool',mirror_id='mirror')
+        plan=dict(mirror_name='known-mirror',geometry=dict(resiliency='Mirror',copies=2,columns=2,provisioning='Fixed')); ids=dict(pool_id='pool',mirror_id='mirror')
         good=job(plan,ids)
         self.assertEqual(validate_attach_jobs([good],plan,ids)['mode'],'OWN_SUSPENDED_REPAIR')
         for field,values in {

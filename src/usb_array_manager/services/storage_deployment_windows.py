@@ -7,6 +7,7 @@ from ctypes import wintypes as W
 
 from usb_array_manager.services.production_vhdx import ProductionError, token
 from usb_array_manager.services.production_windows import WindowsProductionRunner, ps_quote
+from usb_array_manager.services.storage_layout import layout_for_plan
 
 
 # Every mutating invocation resolves exact CIM relationships again in-process.
@@ -28,6 +29,34 @@ function SameIds($a,$b) {
     $right=@($b | ForEach-Object {Key $_} | Sort-Object)
     return ($left.Count -eq $right.Count -and
         (($left -join [char]10) -ceq ($right -join [char]10)))
+}
+function LayoutInteger($value) {
+    return ($null -ne $value -and $value.GetType().FullName -cin @(
+        'System.Byte','System.SByte','System.Int16','System.UInt16',
+        'System.Int32','System.UInt32','System.Int64','System.UInt64'
+    ))
+}
+function LayoutProfile($plan) {
+    $g=$plan.geometry
+    if($null -eq $g){throw 'Authorized storage geometry is missing'}
+    if($g -is [System.Collections.IDictionary]){$names=@($g.Keys)}
+    elseif($g -is [pscustomobject]){$names=@($g.PSObject.Properties.Name)}
+    else {throw 'Authorized storage geometry is malformed'}
+    if($names.Count -ne 4 -or @($names | Where-Object {
+        $_ -cnotin @('resiliency','copies','columns','provisioning')
+    }).Count -ne 0 -or
+       -not ($g.resiliency -is [string]) -or -not ($g.provisioning -is [string]) -or
+       -not (LayoutInteger $g.copies) -or -not (LayoutInteger $g.columns) -or
+       $g.provisioning -cne 'Fixed'){
+        throw 'Authorized storage geometry is malformed'
+    }
+    if($g.resiliency -ceq 'Mirror' -and $g.copies -eq 2 -and $g.columns -eq 2){
+        return [pscustomobject]@{resiliency='Mirror'; copies=2; columns=2; provisioning='Fixed'}
+    }
+    if($g.resiliency -ceq 'Simple' -and $g.copies -eq 1 -and $g.columns -eq 4){
+        return [pscustomobject]@{resiliency='Simple'; copies=1; columns=4; provisioning='Fixed'}
+    }
+    throw 'Unsupported authorized storage geometry'
 }
 function PoolTopology($excluded) {
     return @(Get-StoragePool | Where-Object {-not $_.IsPrimordial -and (Key $_.UniqueId) -ne (Key $excluded)} |
@@ -95,26 +124,30 @@ function ResolvePool($plan,$ids) {
     return $pool
 }
 function ResolveMirror($plan,$ids,$pool) {
+    $layout=LayoutProfile $plan
     $all=@($pool | Get-VirtualDisk)
     $v=One @($all | Where-Object {(Key $_.UniqueId) -eq (Key $ids.mirror_id)}) 'owned mirror'
     $members=@($v | Get-PhysicalDisk)
     $wanted=@($plan.members.PSObject.Properties | ForEach-Object {$_.Value.virtual_identity.physical_unique_id})
-    if($all.Count -ne 1 -or [string]$v.ResiliencySettingName -ne 'Mirror' -or
-       [int]$v.NumberOfDataCopies -ne 2 -or [int]$v.NumberOfColumns -ne 2 -or
+    if($all.Count -ne 1 -or -not (LayoutInteger $v.NumberOfDataCopies) -or
+       -not (LayoutInteger $v.NumberOfColumns) -or -not (LayoutInteger $v.Size) -or
+       [string]$v.ResiliencySettingName -cne $layout.resiliency -or
+       [int]$v.NumberOfDataCopies -ne $layout.copies -or [int]$v.NumberOfColumns -ne $layout.columns -or
        [string]$v.ProvisioningType -ne 'Fixed' -or [uint64]$v.Size -ne [uint64]$plan.size -or
        [string]$v.HealthStatus -ne 'Healthy' -or
        -not (SameIds @($v.OperationalStatus | ForEach-Object {[string]$_}) @('OK')) -or
        $members.Count -ne 4 -or -not (SameIds @($members | ForEach-Object {$_.UniqueId}) $wanted)){
-        throw 'Actual mirror geometry or membership differs from authorization'
+        throw 'Actual virtual disk geometry or membership differs from authorization'
     }
     return $v
 }
 function MirrorCapacity($pool,$plan) {
-    $s=One @($pool | Get-VirtualDiskSupportedSize -ResiliencySettingName Mirror) 'mirror supported size'
+    $layout=LayoutProfile $plan
+    $s=One @($pool | Get-VirtualDiskSupportedSize -ResiliencySettingName $layout.resiliency) 'virtual disk supported size'
     if($null -eq $s.VirtualDiskSizeMin -or $null -eq $s.VirtualDiskSizeMax -or
        $null -eq $s.VirtualDiskSizeDivisor -or [uint64]$s.VirtualDiskSizeMin -eq 0 -or
        [uint64]$s.VirtualDiskSizeMax -lt [uint64]$s.VirtualDiskSizeMin -or
-       [uint64]$s.VirtualDiskSizeDivisor -eq 0){throw 'Mirror capacity evidence unavailable'}
+       [uint64]$s.VirtualDiskSizeDivisor -eq 0){throw 'Virtual disk capacity evidence unavailable'}
     $requested=[uint64]$plan.size
     $supported=($requested -ge [uint64]$s.VirtualDiskSizeMin -and
         $requested -le [uint64]$s.VirtualDiskSizeMax -and
@@ -123,13 +156,13 @@ function MirrorCapacity($pool,$plan) {
         requested=$requested; minimum=[uint64]$s.VirtualDiskSizeMin
         maximum=[uint64]$s.VirtualDiskSizeMax; divisor=[uint64]$s.VirtualDiskSizeDivisor
         supported=$supported
-        scope='Provider Mirror size bounds only; exact requested geometry still requires live verification'
+        scope=('Provider '+$layout.resiliency+' size bounds only; exact requested geometry still requires live verification')
     }
 }
 function AssertMirrorCapacity($pool,$plan) {
     $capacity=MirrorCapacity $pool $plan
     if(-not $capacity.supported){
-        throw ('Mirror capacity precheck failed: requested {0} bytes; supported minimum {1}, maximum {2}, increment {3}. A revised size requires a new human-authorized plan; no automatic resize.' -f
+        throw ('Virtual disk capacity precheck failed: requested {0} bytes; supported minimum {1}, maximum {2}, increment {3}. A revised size requires a new human-authorized plan; no automatic resize.' -f
             $capacity.requested,$capacity.minimum,$capacity.maximum,$capacity.divisor)
     }
 }
@@ -168,6 +201,7 @@ function ResolveVolume($part,$ids) {
     return $vol
 }
 function Snapshot($plan,$ids) {
+    $null=LayoutProfile $plan
     $null=@(Members $plan)
     $pool=ResolvePool $plan $ids
     $sub=One @($pool | Get-StorageSubSystem) 'pool subsystem'
@@ -217,6 +251,7 @@ function Snapshot($plan,$ids) {
 """
 
 MUTATION = r"""
+$layout=LayoutProfile $plan
 $members=@(Members $plan)
 if($members.Count -ne 4){throw 'Exactly four proven members required'}
 AssertOtherPools $plan $ids.pool_id
@@ -258,7 +293,13 @@ if($stage -eq 'POOL_CREATED'){
     if($stage -eq 'MIRROR_CREATED'){
         if(@($pool | Get-VirtualDisk).Count -ne 0){throw 'New pool has an unexpected virtual disk'}
         AssertMirrorCapacity $pool $plan
-        $new=One @($pool | New-VirtualDisk -FriendlyName $plan.mirror_name -ResiliencySettingName Mirror -NumberOfDataCopies 2 -NumberOfColumns 2 -ProvisioningType Fixed -WriteCacheSize 0 -Size ([uint64]$plan.size)) 'new mirror result'
+        if($layout.resiliency -ceq 'Mirror'){
+            $new=One @($pool | New-VirtualDisk -FriendlyName $plan.mirror_name -ResiliencySettingName Mirror -NumberOfDataCopies 2 -NumberOfColumns 2 -ProvisioningType Fixed -WriteCacheSize 0 -Size ([uint64]$plan.size)) 'new mirror result'
+        } else {
+            # Simple has one copy by definition. The provider's resulting copy
+            # count is still verified before partitioning or formatting.
+            $new=One @($pool | New-VirtualDisk -FriendlyName $plan.mirror_name -ResiliencySettingName Simple -NumberOfColumns 4 -ProvisioningType Fixed -WriteCacheSize 0 -Size ([uint64]$plan.size)) 'new simple virtual disk result'
+        }
         $result.mirror_id=[string]$new.UniqueId
     } else {
         $v=ResolveMirror $plan $ids $pool
@@ -420,12 +461,14 @@ $pool=One $pools 'exact known staging pool'
         )
 
     def mutate(self, stage, plan, state):
+        layout_for_plan(plan)
         return self._query(
             COMMON + self._payload(plan, state) + "$stage=" + ps_quote(stage) + "\n" + MUTATION,
             mutation=True,
         )
 
     def snapshot(self, plan, state):
+        layout_for_plan(plan)
         return self._query(
             COMMON + self._payload(plan, state)
             + "\nSnapshot $plan $ids | ConvertTo-Json -Depth 12 -Compress"
@@ -493,6 +536,7 @@ ConvertTo-Json -InputObject @{
 
     def validate_recovery_pool(self, plan, state, proof):
         from usb_array_manager.services.deployment_attachment_staging import verify_staging_pool
+        layout = layout_for_plan(plan)
         observed = self.staging_pool(state['identities']['pool_id'])
         if observed is None:
             raise ProductionError('The discovered recovery pool disappeared.')
@@ -511,7 +555,8 @@ ConvertTo-Json -InputObject @{
                 raise ProductionError('Existing recovery mirror is ambiguous.')
             mirror = mirrors[0]
             if (token(mirror['id']) != token(state['identities']['mirror_id'])
-                    or mirror['resiliency'] != 'Mirror' or mirror['copies'] != 2 or mirror['columns'] != 2
+                    or type(mirror['copies']) is not int or type(mirror['columns']) is not int or type(mirror['size']) is not int
+                    or mirror['resiliency'] != layout.resiliency or mirror['copies'] != layout.copies or mirror['columns'] != layout.columns
                     or mirror['provisioning'] != 'Fixed' or mirror['size'] != plan['size']):
                 raise ProductionError('Existing recovery mirror geometry changed.')
         return dict(pool=observed, mirror=mirror, volume=None)

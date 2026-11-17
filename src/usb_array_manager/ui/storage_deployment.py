@@ -4,11 +4,12 @@ import json
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit,
     QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
 from usb_array_manager.services.storage_deployment import DeploymentConfirmation
+from usb_array_manager.services.storage_layout import layout_for_mode, layout_for_plan
 from usb_array_manager.services.deployment_attachments import AttachmentConfirmation
 from usb_array_manager.services.deployment_attachment_resume import AttachmentResumeConfirmation
 from usb_array_manager.services.deployment_log_recovery import LogRecoveryConfirmation
@@ -21,7 +22,10 @@ class DeploymentDialog(QDialog):
         finishing = bool(review.payload.get("finalization"))
         revised = bool(review.payload.get("revision"))
         continuing = bool(review.payload.get("continuation") or revised)
+        simple = review.payload.get("geometry", {}).get("resiliency") == "Simple"
         self.setWindowTitle("Authorize existing pool continuation" if continuing else "Authorize Storage Spaces deployment")
+        if simple:
+            self.setWindowTitle("Authorize RAID0 / Simple continuation" if continuing else "Authorize RAID0 / Simple deployment")
         if revised:
             self.setWindowTitle("Authorize revised 48 GiB mirror plan")
         if finishing:
@@ -35,6 +39,11 @@ class DeploymentDialog(QDialog):
             "I authorize the verified existing pool, new mirror, partition and NTFS format."
             if continuing else "I authorize the listed four members, new pool, mirror, partition and NTFS format."
         )
+        if simple:
+            self.acknowledge.setText(
+                "I authorize the listed members, " + ("verified existing pool" if continuing else "new pool")
+                + ", RAID0 / Simple virtual disk, partition and NTFS format. One member failure can lose the array."
+            )
         layout.addWidget(self.acknowledge)
         if revised:
             self.acknowledge.setText("I authorize the revised 48 GiB size, verified existing pool, new mirror, partition and NTFS format.")
@@ -49,6 +58,8 @@ class DeploymentDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.execute = buttons.addButton(
             "Finish setup and format NTFS" if finishing else
+            "Continue and format RAID0 / Simple" if simple and continuing else
+            "Deploy and format RAID0 / Simple" if simple else
             "Continue and format the new mirror" if continuing else "Deploy and format the new mirror",
             QDialogButtonBox.ButtonRole.AcceptRole,
         )
@@ -213,6 +224,16 @@ class DeploymentPage(QWidget):
         self.summary = QLabel("NOT DEPLOYED — review the exact four-member plan first.")
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Layout (new arrays only):"))
+        self.mode_selector = QComboBox()
+        self.mode_selector.addItem("Two-way mirror (RAID10-like)", "Mirror")
+        self.mode_selector.addItem("RAID0 / Simple (no redundancy)", "Simple")
+        mode_row.addWidget(self.mode_selector, 1)
+        layout.addLayout(mode_row)
+        self.mode_description = QLabel()
+        self.mode_description.setWordWrap(True)
+        layout.addWidget(self.mode_description)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
         self.details.setPlainText(
@@ -267,6 +288,10 @@ class DeploymentPage(QWidget):
         self.revisionable = False
         self.finalizable = False
         self.pool_missing = False
+        self._recorded_geometry = None
+        self._recorded_layout = None
+        self.mode_selector.currentIndexChanged.connect(self._mode_changed)
+        self._render_layout()
         self.continue_button.setEnabled(False)
         self.revision_button.setEnabled(False)
         self.finalization_button.setEnabled(False)
@@ -275,6 +300,8 @@ class DeploymentPage(QWidget):
         self.log_recovery_button.setEnabled(False)
 
     def set_busy(self, busy):
+        self.mode_selector.setEnabled(not busy and not self.recorded)
+        self._render_layout()
         self.review_button.setEnabled(not busy and not self.recorded)
         self.inspect_button.setEnabled(not busy)
         blocker = ("Recorded pool not discovered. Restore and revalidate the original attachments first."
@@ -292,6 +319,55 @@ class DeploymentPage(QWidget):
         self.attachment_resume_button.setEnabled(not busy and self.recorded and self.revisionable and not self.continuation_blocker)
         self.log_recovery_button.setEnabled(not busy and self.recorded and self.revisionable and self.pool_missing and not self.continuation_blocker)
 
+    def selected_mode(self):
+        if self.recorded:
+            return self._recorded_layout.resiliency if self._recorded_layout else None
+        return self.mode_selector.currentData()
+
+    def _render_layout(self):
+        if self.recorded:
+            geometry = self._recorded_geometry or {}
+            blocked = self.mode_selector.blockSignals(True)
+            self.mode_selector.setCurrentIndex(self.mode_selector.findData(self.selected_mode()))
+            self.mode_selector.blockSignals(blocked)
+            if self._recorded_layout is None:
+                text = "Recorded layout unavailable or unsupported. Existing deployment is locked; inspect its state."
+            else:
+                text = (f"Recorded layout: {geometry.get('resiliency', 'Unknown')} / "
+                        f"{geometry.get('copies', 'Unknown')} data copies / {geometry.get('columns', 'Unknown')} columns / "
+                        f"{geometry.get('provisioning', 'Unknown')}. Layout changes do not apply to this existing array.")
+            self.mode_description.setText(text)
+            self.mode_description.setStyleSheet("")
+        elif self.selected_mode() == "Simple":
+            selected = layout_for_mode("Simple")
+            self.mode_description.setText(
+                f"{selected.label}: {selected.copies} data copy / {selected.columns} columns / Fixed. "
+                "No redundancy: one member failure can lose the array. "
+                "Uses the four members' combined capacity; exact usable size is calculated in the review."
+            )
+            self.mode_description.setStyleSheet("color: #b00020;")
+        else:
+            selected = layout_for_mode("Mirror")
+            self.mode_description.setText(
+                f"{selected.label}: {selected.copies} data copies / {selected.columns} columns / Fixed. "
+                "Windows controls allocation. "
+                "About half the combined capacity is usable; exact size is calculated in the review."
+            )
+            self.mode_description.setStyleSheet("")
+
+    def _mode_changed(self):
+        self._render_layout()
+        if self.recorded:
+            return
+        self.summary.setText("NOT DEPLOYED — layout selection changed; review the exact four-member plan.")
+        self.details.setPlainText(
+            self.mode_description.text() + "\n\n"
+            "Requires four current-session verified production VHDXs, clear cleanup and trusted state.\n"
+            "Selection changes no storage. Review and separate typed confirmation are required before deployment.\n"
+            "Actual resulting geometry must be verified before formatting."
+        )
+        self.progress.setText("Layout selection changed. No deployment operation started.")
+
     def set_result(self, result):
         recorded = result.get("recorded")
         live = result.get("live")
@@ -301,19 +377,29 @@ class DeploymentPage(QWidget):
         elif isinstance(live, dict) and live.get("pool") and result["status"] == "COMPLETE":
             self.pool_missing = False
         self.recorded = recorded is not None
+        authorized = recorded.get("authorized") if isinstance(recorded, dict) else None
+        geometry = authorized.get("geometry") if isinstance(authorized, dict) else None
+        self._recorded_geometry = geometry if isinstance(geometry, dict) else None
+        try:
+            self._recorded_layout = layout_for_plan(authorized)
+        except ValueError:
+            self._recorded_layout = None
         self.revisionable = bool(
             recorded and recorded.get("status") == "RECOVERY REQUIRED"
+            and self.selected_mode() == "Mirror"
             and recorded.get("stage") == "POOL_CREATED" and recorded.get("pending_stage") == "MIRROR_CREATED"
             and recorded.get("continued_from") and not recorded.get("revised_from")
         )
         self.finalizable = bool(
             recorded and recorded.get("status") == "RECOVERY REQUIRED"
+            and self.selected_mode() == "Mirror"
             and recorded.get("stage") == "MIRROR_CREATED"
             and recorded.get("pending_stage") is None
             and recorded.get("revised_from") and not recorded.get("finalized_from")
         )
         self.continuable = bool(
             recorded and recorded.get("status") == "RECOVERY REQUIRED"
+            and self._recorded_layout is not None
             and recorded.get("stage") == "POOL_CREATED"
             and recorded.get("pending_stage") is None
             and not recorded.get("continued_from")

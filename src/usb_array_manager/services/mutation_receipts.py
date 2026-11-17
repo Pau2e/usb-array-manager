@@ -168,6 +168,7 @@ class MutationJournal:
 def resolved_continuations(operations):
     """A verified continuation can resolve an exact unchanged historical receipt."""
     from usb_array_manager.services.production_vhdx import digest
+    from usb_array_manager.services.storage_deployment import DeploymentReview, StorageDeploymentService, verify_observation
 
     resolved = {}
     for identifier, record in operations.items():
@@ -181,6 +182,8 @@ def resolved_continuations(operations):
         previous = result.get("previous_deployment")
         try:
             authorized = json.loads(record["authorized_identity_snapshot"]["review"]["payload_json"])
+            StorageDeploymentService._validate_plan(authorized, allow_legacy_size=True)
+            verify_observation(authorized, result, result['observed'], 'FINAL_VERIFIED')
             binding = authorized["continuation"]
             valid = (
                 result["status"] == "COMPLETE" and result["stage"] == "FINAL_VERIFIED"
@@ -193,15 +196,16 @@ def resolved_continuations(operations):
                 and previous["stage"] == "POOL_CREATED" and previous["pending_stage"] is None
                 and set(binding) == {"operation_id", "receipt_digest", "deployment_digest", "pool_id", "boot_time", "state_revision", "observed_digest"}
                 and authorized == result["authorized"]
+                and authorized['geometry'] == previous['authorized']['geometry']
                 and record["authorized_identity_snapshot"]["phrase"] ==
-                "CONTINUE STORAGE MIRROR " + authorized["deployment_id"][:8].upper()
+                DeploymentReview(json.dumps(authorized)).phrase
                 and [s["command"] for s in record["steps"]] == [
                     "MIRROR_CREATED", "DISK_INITIALIZED", "PARTITION_CREATED",
                     "FORMAT_COMPLETED", "IO_VERIFIED",
                 ]
                 and all(s["result"]["status"] == "VERIFIED" for s in record["steps"])
             )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, RuntimeError):
             valid = False
         if valid:
             resolved[source["operation_id"]] = identifier

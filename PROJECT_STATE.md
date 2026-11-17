@@ -4,10 +4,47 @@
 
 **v0.8.5 — restart / reconnect recovery**
 
-### Current development checkpoint — 2026-11-16
+### Current development checkpoint — 2026-11-17
+
+The user-approved extension selects Mirror or RAID0 / Simple for NEW arrays only.
+The existing M: array remains pinned to its recorded Mirror geometry. No existing
+array conversion, removal, pool recreation or member replacement workflow was
+added. Selecting a layout changes presentation only; deployment still requires
+the exact reviewed four members and a separate typed human confirmation.
+
+The shared profiles are Mirror / 2 copies / 2 columns / Fixed and Simple / 1 copy /
+4 columns / Fixed. Fresh plans reserve 2 GiB per member: four 26 GiB members plan
+48 GiB Mirror or 96 GiB Simple. Provider capacity bounds and actual queried
+geometry remain authoritative; unsupported requests stop without automatic
+shrinking. Original Mirror plans with the old 1 GiB reserve remain accepted only
+through their unchanged receipt-backed historical paths.
+
+Deployment, identity/ownership proof, final revalidation, mutation receipts and
+durable stages are shared. Simple creation omits NumberOfDataCopies, but live
+verification still requires one actual copy and four actual columns. Simple
+requires quiet storage jobs and cannot use the Mirror repair-job exception.
+Normal Simple continuation preserves its reviewed size; the historical 48 GiB
+revision and finalization paths stay Mirror-only.
+
+The new modules cover 47 focused methods: 14 deployment/profile, eight native
+adapter, 14 GUI and 11 recovery cases. Related focused regressions also passed.
+All 1315 distinct full-suite methods passed in three isolated groups
+(502/333/480), alongside critical Ruff, compilation and whitespace checks.
+Development performed no production VHDX source write,
+live deployment, reboot or detach. Manual tests require a fresh isolated test
+context and four proven unpooled test members, preserving current M: and its
+state/evidence. See docs/v0.8.5-report.md for the staged plan.
+
+The latest persisted recovery is dated 16 November at 20:56 Bangkok. It is
+historical evidence; fresh read-only recovery inspection establishes current
+availability. A compatibility check read the existing PC journal: CLEAR, 25
+operations, zero pending, 12 resolved historical operations. Top-level PC JSON
+hashes stayed unchanged; this does not constitute a new live-array test.
+
+### Previous v0.8.5 review checkpoint — 2026-11-16
 
 The original 48 GiB two-copy/two-column mirror and NTFS volume were created in
-v0.8.4. The latest recorded successful recovery restored M: at 12:05 Bangkok on
+v0.8.4. A recorded successful access restoration returned M: at 12:05 Bangkok on
 16 November, operation 90cbab80ce064de99cc5ca72e9719508. Treat that as recorded
 evidence; fresh read-only recovery inspection establishes current live state.
 

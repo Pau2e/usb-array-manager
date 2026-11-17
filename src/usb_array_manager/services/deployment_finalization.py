@@ -8,6 +8,7 @@ from usb_array_manager.services.application_logging import operation_metadata
 from usb_array_manager.services.host_preparation import now
 from usb_array_manager.services.mutation_receipts import MutationJournal
 from usb_array_manager.services.production_vhdx import digest
+from usb_array_manager.services.storage_layout import MIRROR, layout_for_plan
 
 OPERATION = "StorageDeploymentService.finalize_deployment"
 STOP_REASON = "Active or unknown storage jobs block revised deployment."
@@ -19,7 +20,7 @@ def finalization_code_hashes():
     root = Path(__file__).parent
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in (
         "deployment_finalization.py", "storage_deployment.py", "storage_deployment_windows.py",
-        "mutation_receipts.py", "production_windows.py", "vhdx_write_target.py",
+        "mutation_receipts.py", "production_windows.py", "vhdx_write_target.py", "storage_layout.py",
     )}
 
 
@@ -38,6 +39,8 @@ def mirror_finalization_source(d, operations, log_marker=None):
         previous = d["previous_deployment"]
         source = Service.revision_with_attachments(previous, operations, log_marker=log_marker)
         auth = d["authorized"]
+        if layout_for_plan(auth) != MIRROR:
+            raise DeploymentError('Legacy finalization is limited to the original Mirror profile.')
         binding = auth["revision"]
         record = operations[d["operation_id"]]
         step, = record["steps"]

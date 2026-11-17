@@ -79,7 +79,8 @@ class AttachmentResumeDialogTests(unittest.TestCase):
         page = DeploymentPage()
         self.addCleanup(page.close)
         record = dict(status="RECOVERY REQUIRED", stage="POOL_CREATED", pending_stage="MIRROR_CREATED",
-                      continued_from={"operation_id": "original"}, identities={"pool_id": "pool"})
+                      continued_from={"operation_id": "original"}, identities={"pool_id": "pool"},
+                      authorized={"geometry": dict(resiliency="Mirror", copies=2, columns=2, provisioning="Fixed")})
         page.set_result(dict(status="RECOVERY REQUIRED", recorded=record, live={"pool_candidates": []}))
         self.assertTrue(page.attachment_resume_button.isEnabled())
         self.assertTrue(page.pool_missing)

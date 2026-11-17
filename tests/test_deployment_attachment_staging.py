@@ -51,7 +51,8 @@ def staging_fixture(attached=1):
             rows.append(dict(id="{" + pd_guid + "}", object_id=old[slot]["physical_object_id"],
                              device_id="", bus="File Backed Virtual", health="Warning",
                              operational=["Lost Communication"], size=SIZE))
-    backend = dict(pool_name=POOL_NAME, subsystem_id=SUBSYSTEM_ID, members=members, other_pools=[])
+    backend = dict(pool_name=POOL_NAME, subsystem_id=SUBSYSTEM_ID, members=members, other_pools=[],
+                   geometry=dict(resiliency='Mirror', copies=2, columns=2, provisioning='Fixed'))
     plan = dict(backend_plan=backend, source=dict(pool_id=POOL_ID))
     d = dict(identities=dict(pool_id=POOL_ID), member_proof=old)
     observed = dict(id=POOL_ID, name=POOL_NAME, health="Healthy" if attached == 4 else "Unhealthy",

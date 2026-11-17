@@ -142,7 +142,7 @@ function New-VirtualDisk {
                                         (47, 2147483648, False), (48, 0, False)):
             with self.subTest(size=size, divisor=divisor):
                 script = COMMON + mocks.replace("__DIVISOR__", str(divisor))
-                script += "\n$plan=@{size=" + str(size * 1024**3) + ";mirror_name='reviewed'};$ids=@{pool_id='owned-pool'};$stage='MIRROR_CREATED';$failure=$null\n"
+                script += "\n$plan=@{size=" + str(size * 1024**3) + ";mirror_name='reviewed';geometry=@{resiliency='Mirror';copies=2;columns=2;provisioning='Fixed'}};$ids=@{pool_id='owned-pool'};$stage='MIRROR_CREATED';$failure=$null\n"
                 script += "try {$null=& {\n" + MUTATION + "\n}} catch {$failure=[string]$_}\n"
                 script += "ConvertTo-Json @{wrote=$script:wrote;size=$plan.size;failure=$failure} -Compress"
                 result = self.run_powershell(script)
@@ -176,7 +176,8 @@ function New-VirtualDisk {
             for s in range(1, 5)
         }
         plan = dict(members=members, size=size, label="USBArray",
-                    other_pools=[], subsystem_id="subsystem")
+                    other_pools=[], subsystem_id="subsystem",
+                    geometry=dict(resiliency='Mirror', copies=2, columns=2, provisioning='Fixed'))
         state = dict(
             identities=dict(pool_id="pool", mirror_id="mirror", disk_id="disk",
                             partition_id="part", volume_id="volume"),

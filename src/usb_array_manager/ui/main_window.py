@@ -1363,7 +1363,8 @@ class MainWindow(QMainWindow):
     def _review_storage_deployment(self):
         self._selected_backend_name = self._vhdx_backend.name
         self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
-        self._start_deployment_worker("review", self._deployment_service.review)
+        mode = self._backend_tab.storage_deployment.selected_mode()
+        self._start_deployment_worker("review", lambda log: self._deployment_service.review(log, mode=mode))
 
     def _inspect_storage_deployment(self):
         self._start_deployment_worker("inspect", self._deployment_service.inspect)

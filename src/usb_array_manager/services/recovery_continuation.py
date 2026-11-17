@@ -2,6 +2,7 @@
 import json
 
 from usb_array_manager.services.production_vhdx import ProductionError, digest, token
+from usb_array_manager.services.storage_layout import layout_for_plan
 
 OPERATION = 'ArrayRecoveryService.continue_recovery'
 STOP = 'Topology or storage jobs block recovery attachment.'
@@ -72,6 +73,8 @@ def verified_prefix(previous, operations, deployment):
 
 def validate_attach_jobs(jobs, plan, identities):
     """This exception authorizes original-file attach only, never a pool write."""
+    if layout_for_plan(plan).resiliency != 'Mirror':
+        raise ProductionError('The suspended mirror-repair exception is forbidden for Simple recovery.')
     if not isinstance(jobs, list) or len(jobs) != 1:
         raise ProductionError('Recovery requires quiet storage or one exact suspended owned repair job.')
     j = jobs[0]
@@ -95,6 +98,12 @@ def validate_attach_jobs(jobs, plan, identities):
     if not valid:
         raise ProductionError('Storage job is not the exact suspended background repair of this existing mirror.')
     return dict(mode='OWN_SUSPENDED_REPAIR', jobs=jobs)
+
+
+def require_recovery_job_profile(plan, jobs):
+    """An archived Simple continuation must prove quiet jobs, never mirror repair."""
+    if layout_for_plan(plan).resiliency == 'Simple' and jobs != dict(mode='QUIET', jobs=[]):
+        raise ProductionError('Simple recovery requires quiet jobs; mirror repair evidence cannot authorize it.')
 
 
 def source_for_service(service):
@@ -126,6 +135,7 @@ def resolved_recovery_continuations(operations):
             previous, deployment = result['previous_recovery'], result['deployment_snapshot']
             source = verified_prefix(previous, operations, deployment)
             auth = json.loads(record['authorized_identity_snapshot']['review']['payload_json'])
+            require_recovery_job_profile(auth['backend_plan'], auth['recovery_jobs'])
             final = result['result']
             d = dict(deployment, member_proof=final['member_proof'])
             verify_observation(final['backend_plan'], d, final['live'], 'FINAL_VERIFIED')

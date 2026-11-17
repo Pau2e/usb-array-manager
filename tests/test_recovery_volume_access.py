@@ -17,7 +17,8 @@ PARTITION = '{11111111-2222-4333-8444-555555555555}'
 def fixture():
     members = {str(s): dict(logical_bytes=10*1024**3,
                            virtual_identity=dict(physical_unique_id='member-'+str(s))) for s in range(1,5)}
-    plan = dict(members=members, size=8*1024**3, label='USBArray', other_pools=[], subsystem_id='subsystem')
+    plan = dict(members=members, size=8*1024**3, label='USBArray', other_pools=[], subsystem_id='subsystem',
+                geometry=dict(resiliency='Mirror', copies=2, columns=2, provisioning='Fixed'))
     ids = dict(pool_id='pool', mirror_id='mirror', disk_id='disk', partition_id=PARTITION, volume_id=VOLUME)
     live = dict(pool=dict(id='pool', subsystem_id='subsystem', health='Healthy', operational=['OK'],
                           read_only=False, primordial=False, member_ids=['member-'+str(s) for s in range(1,5)], virtual_ids=['mirror']),

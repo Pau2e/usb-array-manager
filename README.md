@@ -57,6 +57,27 @@ reconciler and current attachment identities. `backend.recovery` preserves the
 actual recovery status; `current_array_proven` is true only for a recovered array
 without blockers. Historical deployment evidence remains unchanged.
 
+**New arrays can now select a layout** under **Backend / Deployment → Storage
+Spaces deployment**. Mirror remains the default. Changing the selector starts no
+operation; review the exact four-member plan and provide its separate typed
+confirmation before deployment.
+
+| New-array mode | Data copies | Columns | Provisioning | Planned size with four 26 GiB members |
+|---|---:|---:|---|---:|
+| Two-way mirror / RAID10-like | 2 | 2 | Fixed | 48 GiB |
+| RAID0 / Simple | 1 | 4 | Fixed | 96 GiB |
+
+Simple has no redundancy: losing one member can make the entire array unavailable.
+These fresh-plan estimates reserve 2 GiB per member. Windows must still prove
+supported capacity and the actual resulting geometry before formatting; an
+unsupported request stops without automatic resizing or mode fallback.
+
+This choice applies **only before creating a new array**. The existing M: array
+keeps its recorded Mirror layout and its selector stays locked. No conversion,
+removal or recreation command for existing arrays is included. Historical Mirror
+plans using the older capacity estimate remain readable through their original
+receipt-backed recovery paths; they are not new deployment choices.
+
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.
 

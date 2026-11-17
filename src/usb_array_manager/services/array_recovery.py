@@ -10,6 +10,7 @@ from usb_array_manager.services.probe_cleanup import ProbeCleanupGate
 from usb_array_manager.services.production_vhdx import digest, ProductionError, token
 from usb_array_manager.services.state_file import StateFile, observe_state_files
 from usb_array_manager.services.storage_deployment import verify_observation
+from usb_array_manager.services.storage_layout import layout_for_plan
 
 
 @dataclass(frozen=True)
@@ -30,32 +31,41 @@ class RecoveryReview:
 
     def describe(self):
         p = self.payload
+        simple = (p.get('backend_plan') or {}).get('geometry', {}).get('resiliency') == 'Simple'
+        object_name = 'Simple virtual disk' if simple else 'Mirror'
         lines = [
             'Reattach ONLY the exact existing detached production VHDXs.',
-            'Preserve already proven attachments, the existing pool, mirror, partition and NTFS volume.',
+            ('Preserve already proven attachments, the existing pool, Simple virtual disk, partition and NTFS volume.'
+             if simple else 'Preserve already proven attachments, the existing pool, mirror, partition and NTFS volume.'),
             'No creation, replacement, formatting, repair, detach or drive-letter reassignment.',
-            'Pool: ' + p['identities']['pool_id'], 'Mirror: ' + p['identities']['mirror_id'],
+            'Pool: ' + p['identities']['pool_id'], object_name + ': ' + p['identities']['mirror_id'],
             'Volume: ' + p['identities']['volume_id'],
             *[f"Slot {s}: {r['attachment']} — {r['path']}" for s, r in p['slots'].items()],
             'Any uncertain attachment intent requires human reconciliation; no automatic replay.',
         ]
+        if simple:
+            lines.append('Simple stripe has one data copy and no drive-failure protection. All four original members are required.')
         if p.get('continuation'):
             lines += ['Preserve verified slots: ' + ', '.join(p['continuation']['preserved']),
-                      'Attach ONLY remaining original slots: ' + ', '.join(p['continuation']['remaining']),
+                      'Attach ONLY remaining original slots: ' + ', '.join(p['continuation']['remaining'])]
+            lines += (['Storage jobs must be quiet. The suspended mirror-repair exception never applies to Simple.'] if simple else [
                       'Windows has a suspended job belonging to this exact mirror, or storage is quiet.',
-                      'Attaching the original member may let Windows resume its existing background synchronization.',
+                      'Attaching the original member may let Windows resume its existing background synchronization.'])
+            lines += [
                       'No Repair, Resume-StorageJob, cancellation or other job mutation command is issued.']
         if p.get('completion'):
             access = p['volume_access']
             lines = ['Restore access to the exact healthy existing NTFS volume.',
                      'All four original attachments are already proven; no attach is dispatched.',
-                     'Pool: ' + p['identities']['pool_id'], 'Mirror: ' + p['identities']['mirror_id'],
+                     'Pool: ' + p['identities']['pool_id'], object_name + ': ' + p['identities']['mirror_id'],
                      'Volume: ' + p['identities']['volume_id'],
                      'Current letter: ' + (access['current_letter'] or '(none)'),
                      'Reviewed access letter: ' + access['target_letter'] + ':',
                      'An occupied letter is never taken from another volume.',
                      'No create, format, repair, detach or deletion. Original receipts are retained.',
                      'Final mounted-volume verification and a successful operation receipt are required.']
+            if simple:
+                lines.append('Simple stripe has one data copy and no drive-failure protection.')
         return '\n'.join(lines)
 
 
@@ -86,6 +96,14 @@ class ArrayRecoveryService:
             value['physical'] = {k: v for k, v in key['physical'].items() if k != 'location_paths'}
             return value
         return stable(current) == stable(expected)
+
+    @staticmethod
+    def _recovery_attach_jobs(runner, plan, identities):
+        if layout_for_plan(plan).resiliency == 'Simple':
+            if runner.no_storage_jobs() is not True:
+                raise ProductionError('Active or unknown storage jobs block Simple recovery attachment.')
+            return dict(mode='QUIET', jobs=[])
+        return runner.recovery_attach_jobs(plan, identities)
 
     def load(self):
         data = StateFile(self.path).read({'schema_version': 1, 'recovery': None})
@@ -228,7 +246,7 @@ class ArrayRecoveryService:
                         eligible = dict(result, status='READY TO REATTACH',
                                         blockers=[b for b in result['blockers'] if b not in result['history_blockers']])
                         self._check_prefix(eligible, source)
-                        result['continuation_jobs'] = runner.recovery_attach_jobs(result['backend_plan'], result['identities'])
+                        result['continuation_jobs'] = self._recovery_attach_jobs(runner, result['backend_plan'], result['identities'])
                         result['continuation_ready'] = True
                         result['continuation_remaining'] = source['remaining']
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
@@ -324,7 +342,7 @@ class ArrayRecoveryService:
                     result['log_prepared'] = source['log_prepared']
                     for slot in source['remaining']:
                         runner.verify_recovered(result['backend_plan']['members'][slot],source['log_prepared'][slot])
-                result['recovery_jobs'] = runner.recovery_attach_jobs(result['backend_plan'], result['identities'])
+                result['recovery_jobs'] = self._recovery_attach_jobs(runner, result['backend_plan'], result['identities'])
                 result['binding'] = self._binding(result)
                 return RecoveryReview(json.dumps(result, sort_keys=True))
             finally:
@@ -373,7 +391,7 @@ class ArrayRecoveryService:
                     raise ProductionError('Administrator rights are required for recovery attachment.')
                 if allowed:
                     self._check_prefix(current, allowed)
-                    if runner.recovery_attach_jobs(approved['backend_plan'], approved['identities']) != approved['recovery_jobs']:
+                    if self._recovery_attach_jobs(runner, approved['backend_plan'], approved['identities']) != approved['recovery_jobs']:
                         raise ProductionError('Authorized suspended job state changed after confirmation.')
                 elif runner.no_storage_jobs() is not True:
                     raise ProductionError('Active or unknown storage jobs block recovery attachment.')
@@ -398,7 +416,7 @@ class ArrayRecoveryService:
                     seen_pool = seen_pool or fresh['pool_present']
                     if fresh['source'] != approved['source'] or fresh['boot_time'] != approved['boot_time'] or fresh['blockers']:
                         raise ProductionError('Recovery source or member proof changed before attachment.')
-                    jobs_match = (runner.recovery_attach_jobs(approved['backend_plan'], approved['identities']) == approved['recovery_jobs']
+                    jobs_match = (self._recovery_attach_jobs(runner, approved['backend_plan'], approved['identities']) == approved['recovery_jobs']
                                   if allowed else runner.no_storage_jobs() is True)
                     if fresh['backend_plan'] != approved['backend_plan'] or not jobs_match:
                         raise ProductionError('Topology or storage jobs block recovery attachment.')
@@ -416,7 +434,7 @@ class ArrayRecoveryService:
                     log('Slot ' + slot + ': durable intent saved; final target and job revalidation before attach.')
                     # Re-observe immediately after durable intent, before native dispatch.
                     again = self._observe(runner, allowed)
-                    jobs_match = (runner.recovery_attach_jobs(approved['backend_plan'], approved['identities']) == approved['recovery_jobs']
+                    jobs_match = (self._recovery_attach_jobs(runner, approved['backend_plan'], approved['identities']) == approved['recovery_jobs']
                                   if allowed else runner.no_storage_jobs() is True)
                     if self._binding(again) != self._binding(fresh) or not jobs_match:
                         raise ProductionError('Recovery target changed immediately before native attachment.')
@@ -451,7 +469,9 @@ class ArrayRecoveryService:
                 if final['status'] == 'ACCESS REQUIRED':
                     raise ProductionError('Existing volume is healthy but has no drive letter; review restoring access.')
                 if final['status'] != 'RECOVERED' or final['source'] != approved['source'] or final['boot_time'] != approved['boot_time']:
-                    raise ProductionError('Existing pool/mirror/NTFS could not be proven after attachment.')
+                    raise ProductionError('Existing pool/Simple virtual disk/NTFS could not be proven after attachment.'
+                                          if layout_for_plan(approved['backend_plan']).resiliency == 'Simple'
+                                          else 'Existing pool/mirror/NTFS could not be proven after attachment.')
                 r.update(status='RECOVERED', result=final, updated_at=now())
                 StateFile(self.path).commit(state)
                 return json.loads(json.dumps(r))

@@ -45,6 +45,7 @@ class RecoveryWindowsTests(unittest.TestCase):
     def test_existing_mirror_during_partial_rediscovery_preserves_strict_member_rules(self):
         plan,state,proof,observation=staging_fixture(1)
         backend=plan['backend_plan']; backend['size']=48*1024**3
+        backend['geometry']=dict(resiliency='Mirror',copies=2,columns=2,provisioning='Fixed')
         state['identities']['mirror_id']='existing-mirror'
         observation['virtual_ids']=['existing-mirror']
         mirror=dict(id='existing-mirror',resiliency='Mirror',copies=2,columns=2,provisioning='Fixed',size=backend['size'])
@@ -61,6 +62,7 @@ class RecoveryWindowsTests(unittest.TestCase):
     def test_zero_live_members_requires_all_four_exact_tombstones_never_promotes_them(self):
         plan,state,proof,observation=staging_fixture(0)
         backend=plan['backend_plan']; backend['size']=48*1024**3
+        backend['geometry']=dict(resiliency='Mirror',copies=2,columns=2,provisioning='Fixed')
         state['identities']['mirror_id']='existing-mirror'
         observation['virtual_ids']=['existing-mirror']
         mirror=dict(id='existing-mirror',resiliency='Mirror',copies=2,columns=2,provisioning='Fixed',size=backend['size'])

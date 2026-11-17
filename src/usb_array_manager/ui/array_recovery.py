@@ -123,7 +123,8 @@ class RecoveryPage(QWidget):
         pool = live.get('pool') or {}
         mirror = live.get('mirror') or {}
         volume = live.get('volume') or {}
-        lines.append('Pool: ' + pool.get('health', 'NOT PROVEN') + ' | Mirror: ' + mirror.get('health', 'NOT PROVEN'))
+        disk_label = 'Virtual disk' + (' (' + mirror['resiliency'] + ')' if mirror.get('resiliency') else '')
+        lines.append('Pool: ' + pool.get('health', 'NOT PROVEN') + ' | ' + disk_label + ': ' + mirror.get('health', 'NOT PROVEN'))
         lines.append('Final volume: ' + volume.get('filesystem', 'NOT PROVEN') + ' / ' + volume.get('health', 'NOT PROVEN')
                      + (' / ' + volume['letter'] + ':' if volume.get('letter') else ''))
         lines.append(self.next_action())

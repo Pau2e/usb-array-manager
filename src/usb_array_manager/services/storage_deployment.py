@@ -21,6 +21,7 @@ from usb_array_manager.services.production_vhdx import (
 from usb_array_manager.services.state_file import StateError, StateFile
 from usb_array_manager.services.raid10_plan_store import Raid10PlanStore
 from usb_array_manager.services.vhdx_write_target import VHDX_IMAGE_ID_KIND
+from usb_array_manager.services.storage_layout import MIRROR, layout_for_mode, layout_for_plan
 
 STAGES = (
     "PRECHECK", "ATTACHED", "POOL_CREATED", "MIRROR_CREATED", "DISK_INITIALIZED",
@@ -30,6 +31,13 @@ STAGES = (
 
 class DeploymentError(ProductionError):
     pass
+
+
+def _layout(plan):
+    try:
+        return layout_for_plan(plan)
+    except ValueError as error:
+        raise DeploymentError('Authorized deployment geometry is untrusted: ' + str(error)) from error
 
 
 @dataclass(frozen=True)
@@ -42,24 +50,33 @@ class DeploymentReview:
 
     @property
     def phrase(self):
+        layout = _layout(self.payload)
         if self.payload.get("finalization"):
+            if layout != MIRROR:
+                raise DeploymentError('Legacy mirror finalization cannot authorize a different layout.')
             return "FINISH STORAGE MIRROR " + self.payload["deployment_id"][:8].upper()
         if self.payload.get("revision"):
+            if layout != MIRROR:
+                raise DeploymentError('Legacy mirror revision cannot authorize a different layout.')
             return "REVISE STORAGE MIRROR " + self.payload["deployment_id"][:8].upper() + " TO 48 GIB"
         action = "CONTINUE" if self.payload.get("continuation") else "DEPLOY"
-        return action + " STORAGE MIRROR " + self.payload["deployment_id"][:8].upper()
+        name = 'MIRROR' if layout == MIRROR else 'STRIPE'
+        return action + " STORAGE " + name + " " + self.payload["deployment_id"][:8].upper()
 
     def describe(self):
         p = self.payload
+        layout = _layout(p)
+        noun = 'mirror' if layout == MIRROR else 'striped virtual disk'
         finalization = p.get("finalization")
         continuation = finalization or p.get("continuation") or p.get("revision")
         lines = [
             ("Finish the verified existing mirror " + finalization["mirror_id"]
              if finalization else "Continue from the verified existing pool " + continuation["pool_id"]
-             if continuation else "Create a NEW Storage Spaces two-way mirror and format its new volume NTFS."),
-            "Requested geometry: Mirror, 2 data copies, 2 columns, Fixed provisioning.",
-            "RAID10-like layout. Windows controls allocation across the four members.",
-            f"Planned mirror size: {gib(p['size'])}. NTFS usable space will be smaller.",
+             if continuation else "Create a NEW Storage Spaces " + ('two-way mirror' if layout == MIRROR else 'RAID0 / Simple stripe') + " and format its new volume NTFS."),
+            f"Requested geometry: {layout.resiliency}, {layout.copies} data copies, {layout.columns} columns, Fixed provisioning.",
+            ("RAID10-like layout. Windows controls allocation across the four members." if layout == MIRROR else
+             "RAID0: NO REDUNDANCY. Losing one member can make the entire array unavailable."),
+            f"Planned {noun} size: {gib(p['size'])}. NTFS usable space will be smaller.",
             "All four production images will remain attached after application exit.",
             "Reboot/reconnect recovery requires later human review.",
             "A new disposable 64 KiB file will verify NTFS read/write and be deleted on close.",
@@ -80,12 +97,12 @@ class DeploymentReview:
             ]
         lines += [
             ("Existing verified pool: " if continuation else "New pool: ") + p["pool_name"],
-            ("Existing verified mirror: " if finalization else "New mirror: ") + p["mirror_name"],
+            ("Existing verified mirror: " if finalization else "New " + noun + ": ") + p["mirror_name"],
         ]
         if continuation:
             lines += [
                 ("Remaining stages: GPT initialization, new partition, NTFS format and read/write verification."
-                 if finalization else "Remaining stages: mirror, GPT initialization, new partition, NTFS format and read/write verification."),
+                 if finalization else "Remaining stages: " + noun + ", GPT initialization, new partition, NTFS format and read/write verification."),
                 "Historical operation: " + continuation["operation_id"],
             ]
         if p.get("revision"):
@@ -151,6 +168,7 @@ def _identifier(value):
 
 def verify_observation(plan, state, observed, stage, *, require_drive_letter=True):
     """Check live associations and actual geometry at every stage boundary."""
+    layout = _layout(plan)
     ids = state["identities"]
     expected = {token(m["virtual_identity"]["physical_unique_id"]) for m in plan["members"].values()}
     pool = observed.get("pool")
@@ -180,13 +198,13 @@ def verify_observation(plan, state, observed, stage, *, require_drive_letter=Tru
         not _identifier(ids.get("mirror_id"))
         or token(mirror.get("id")) != token(ids["mirror_id"])
         or list(map(token, pool.get("virtual_ids", []))) != [token(ids["mirror_id"])]
-        or mirror.get("resiliency") != "Mirror"
-        or type(mirror.get("copies")) is not int or mirror["copies"] != 2
-        or type(mirror.get("columns")) is not int or mirror["columns"] != 2
-        or mirror.get("provisioning") != "Fixed"
+        or mirror.get("resiliency") != layout.resiliency
+        or type(mirror.get("copies")) is not int or mirror["copies"] != layout.copies
+        or type(mirror.get("columns")) is not int or mirror["columns"] != layout.columns
+        or mirror.get("provisioning") != layout.geometry['provisioning']
         or mirror.get("size") != plan["size"]
         or not isinstance(mirror.get("footprint"), int)
-        or not 2 * plan["size"] <= mirror["footprint"] <= sum(m["logical_bytes"] for m in plan["members"].values())
+        or not layout.copies * plan["size"] <= mirror["footprint"] <= sum(m["logical_bytes"] for m in plan["members"].values())
         or mirror.get("health") != "Healthy"
         or mirror.get("operational") != ["OK"]
         or len(mirror.get("member_ids", [])) != 4
@@ -245,6 +263,7 @@ def verify_observation(plan, state, observed, stage, *, require_drive_letter=Tru
 
 
 def verify_mirror_capacity(plan, observed):
+    _layout(plan)
     capacity = observed.get("mirror_capacity")
     if capacity is not None and (
         not isinstance(capacity, dict) or capacity.get("supported") is not True
@@ -321,8 +340,12 @@ class StorageDeploymentService:
         return review
 
     @logged_operation
-    def review(self, log=lambda _: None):
+    def review(self, log=lambda _: None, *, mode='Mirror'):
         log = logged_callback("Storage deployment review", log)
+        try:
+            layout = layout_for_mode(mode)
+        except ValueError as error:
+            raise DeploymentError(str(error)) from error
         with self.preparation.store.exclusive():
             if self.store.load()["deployment"] is not None:
                 raise DeploymentError("Deployment evidence already exists. Read-only reconciliation and human review required.")
@@ -346,14 +369,14 @@ class StorageDeploymentService:
                 environment = runner.environment()
                 self._check_environment(environment, data["members"])
                 identifier = uuid.uuid4().hex
-                size = ((data["reviewed_size"] - GIB) * 2) // ALIGNMENT * ALIGNMENT
+                size = layout.conservative_size(data['members'])
                 if size < GIB:
                     raise DeploymentError("Insufficient conservative mirror capacity.")
                 payload = dict(
                     deployment_id=identifier, pool_name="USBArray-" + identifier,
                     image_identity_kind=VHDX_IMAGE_ID_KIND,
-                    mirror_name="USBMirror-" + identifier, label="USBArray",
-                    size=size, geometry=dict(resiliency="Mirror", copies=2, columns=2, provisioning="Fixed"),
+                    mirror_name=layout.name_prefix + identifier, label="USBArray",
+                    size=size, geometry=layout.geometry,
                     manifest_digest=digest(data), fingerprints=self._fingerprints(),
                     members=data["members"], subsystem_id=environment["subsystem_id"],
                     other_pools=environment["pools"], reviewed_at=now(),
@@ -372,17 +395,21 @@ class StorageDeploymentService:
             raise DeploymentError("A selected member already belongs to a pool.")
 
     @staticmethod
-    def _validate_plan(plan):
+    def _validate_plan(plan, *, allow_legacy_size=False):
+        layout = _layout(plan)
+        sizes = {layout.conservative_size(plan['members'])}
+        if allow_legacy_size and layout == MIRROR:
+            # Only receipt-backed historical paths accept the old estimate.
+            sizes.add(((min(m['logical_bytes'] for m in plan['members'].values()) - GIB) * 2) // ALIGNMENT * ALIGNMENT)
         identifier = plan["deployment_id"]
         if (
             uuid.UUID(identifier).hex != identifier
             or plan["pool_name"] != "USBArray-" + identifier
-            or plan["mirror_name"] != "USBMirror-" + identifier
+            or plan["mirror_name"] != layout.name_prefix + identifier
             or plan["label"] != "USBArray"
-            or plan["geometry"] != dict(resiliency="Mirror", copies=2, columns=2, provisioning="Fixed")
             or set(plan["members"]) != {"1", "2", "3", "4"}
             or type(plan["size"]) is not int
-            or plan["size"] != ((min(m["logical_bytes"] for m in plan["members"].values()) - GIB) * 2) // ALIGNMENT * ALIGNMENT
+            or plan["size"] not in sizes
         ):
             raise DeploymentError("Deployment plan configuration is untrusted.")
 
@@ -399,7 +426,7 @@ class StorageDeploymentService:
             or set(d["identities"]) != {"pool_id"}
         ):
             raise DeploymentError("Continuation requires a verified pool with no later pending command.")
-        StorageDeploymentService._validate_plan(d["authorized"])
+        StorageDeploymentService._validate_plan(d["authorized"], allow_legacy_size=True)
         if any(
             r.get("operation_type") == "StorageDeploymentService.continue_deployment" and r["steps"]
             and r["operation_id"] != failed_continuation for r in operations.values()
@@ -437,6 +464,8 @@ class StorageDeploymentService:
             previous = d["previous_deployment"]
             root = StorageDeploymentService._pool_source(previous, operations, failed_continuation=d["operation_id"])
             auth = d["authorized"]
+            if _layout(auth) != MIRROR or _layout(previous['authorized']) != MIRROR:
+                raise DeploymentError('The historical 48 GiB revision is limited to Mirror deployments.')
             binding = auth["continuation"]
             base = dict(auth)
             base.pop("continuation")
@@ -828,7 +857,8 @@ class StorageDeploymentService:
         if not d["io_verified"]:
             raise DeploymentError("Final read/write verification is absent.")
         d.update(stage="FINAL_VERIFIED", status="COMPLETE", observed=final, pending_stage=None)
-        self._save(data, "COMPLETE: exact pool, actual 2-copy/2-column fixed mirror and usable NTFS verified.", log)
+        layout = _layout(plan)
+        self._save(data, f"COMPLETE: exact pool, actual {layout.copies}-copy/{layout.columns}-column fixed {layout.resiliency} and usable NTFS verified.", log)
         return json.loads(json.dumps(d))
 
     @logged_operation
@@ -837,6 +867,8 @@ class StorageDeploymentService:
         log = logged_callback("Storage deployment", log)
         if not isinstance(confirmation, DeploymentConfirmation):
             raise DeploymentError("Typed deployment confirmation is required.")
+        if any(key in confirmation.review.payload for key in ('continuation', 'revision', 'finalization')):
+            raise DeploymentError('Use the separate confirmation flow for an existing deployment.')
         confirmation.check()
         plan = confirmation.review.payload
         self._validate_plan(plan)

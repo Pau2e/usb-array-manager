@@ -89,6 +89,7 @@ class FinalizationDialogTests(unittest.TestCase):
         self.addCleanup(page.close)
         self.assertFalse(page.finalization_button.isEnabled())
         record = mirror_record()
+        record["authorized"] = {"geometry": dict(resiliency="Mirror", copies=2, columns=2, provisioning="Fixed")}
         page.set_result(dict(status="RECOVERY REQUIRED", recorded=record, live=None))
         self.assertTrue(page.finalization_button.isEnabled())
         self.assertEqual(page.finalization_button.text(), "Review finishing verified mirror setup…")

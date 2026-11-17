@@ -3,7 +3,8 @@ import json
 import re
 
 from usb_array_manager.services.production_vhdx import ProductionError, digest, token
-from usb_array_manager.services.recovery_continuation import verified_prefix
+from usb_array_manager.services.recovery_continuation import verified_prefix, require_recovery_job_profile
+from usb_array_manager.services.storage_layout import layout_for_plan
 
 OPERATION = 'ArrayRecoveryService.restore_access'
 FINAL_STOPS = {
@@ -11,6 +12,13 @@ FINAL_STOPS = {
     'Existing Windows storage job has not reached a proven successful terminal state.',
     'Existing volume is healthy but has no drive letter; review restoring access.',
 }
+
+
+def _final_stop_matches(message, plan):
+    if layout_for_plan(plan).resiliency == 'Simple':
+        return message in ((FINAL_STOPS - {'Existing pool/mirror/NTFS could not be proven after attachment.'})
+                           | {'Existing pool/Simple virtual disk/NTFS could not be proven after attachment.'})
+    return message in FINAL_STOPS
 
 
 def _same_proofs(expected, current):
@@ -84,13 +92,14 @@ def completion_source(previous, operations, deployment):
         source = verified_prefix(previous['previous_recovery'], operations, deployment)
         record = operations[previous['operation_id']]
         auth = previous['authorized']
+        require_recovery_job_profile(auth['backend_plan'], auth['recovery_jobs'])
         remaining, = source['remaining']
         action, = previous['actions']
         step, = record['steps']
         pre = step['final_identity_proof']
         expected_plan = dict(deployment['authorized'], other_pools=auth['backend_plan']['other_pools'])
         valid = (
-            previous['status'] == 'RECOVERY REQUIRED' and previous['exception'] in FINAL_STOPS
+            previous['status'] == 'RECOVERY REQUIRED' and _final_stop_matches(previous['exception'], auth['backend_plan'])
             and record['operation_type'] == 'ArrayRecoveryService.continue_recovery'
             and record['status'] == 'NEEDS_REVIEW' and bool(record.get('ended_at'))
             and record['exception'] == previous['exception'] and record['postcondition'] is None
@@ -153,7 +162,7 @@ def _normal_completion_source(previous, operations, deployment):
         remaining = [s for s in sorted(auth['slots']) if auth['slots'][s]['attachment'] == 'DETACHED']
         attached = {s for s in auth['slots'] if auth['slots'][s]['attachment'] == 'ATTACHED'}
         valid = (
-            previous['status'] == 'RECOVERY REQUIRED' and previous['exception'] in FINAL_STOPS
+            previous['status'] == 'RECOVERY REQUIRED' and _final_stop_matches(previous['exception'], auth['backend_plan'])
             and record['status'] == 'NEEDS_REVIEW' and bool(record.get('ended_at'))
             and record['exception'] == previous['exception'] and record['postcondition'] is None
             and record['operation_type'] == 'ArrayRecoveryService.recover'
