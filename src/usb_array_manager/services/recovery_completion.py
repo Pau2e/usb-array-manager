@@ -5,6 +5,7 @@ import re
 from usb_array_manager.services.production_vhdx import ProductionError, digest, token
 from usb_array_manager.services.recovery_continuation import verified_prefix, require_recovery_job_profile
 from usb_array_manager.services.storage_layout import layout_for_plan
+from usb_array_manager.services.mode_change_receipts import proven_deployment_receipt
 
 OPERATION = 'ArrayRecoveryService.restore_access'
 FINAL_STOPS = {
@@ -36,14 +37,12 @@ def access_only_source(previous, operations, deployment, observed):
     from usb_array_manager.services.storage_deployment import verify_observation
     try:
         identifier = deployment['operation_id']
-        root = operations[identifier]
+        root = proven_deployment_receipt(deployment, operations)
         plan = dict(deployment['authorized'], other_pools=observed['backend_plan']['other_pools'])
         proof = observed['member_proof']
         valid = (
             deployment['status'] == 'COMPLETE' and deployment['stage'] == 'FINAL_VERIFIED'
             and root['status'] == 'SUCCEEDED' and digest(root['postcondition']) == digest(deployment)
-            and root['operation_type'] in {'StorageDeploymentService.deploy', 'StorageDeploymentService.continue_deployment',
-                                           'StorageDeploymentService.revise_deployment', 'StorageDeploymentService.finalize_deployment'}
             and observed['status'] in {'ACCESS REQUIRED', 'RECOVERED'}
             and not observed['blockers'] and not observed['history_blockers']
             and observed['source']['deployment_digest'] == digest(deployment)
@@ -156,7 +155,7 @@ def _normal_completion_source(previous, operations, deployment):
     from usb_array_manager.services.array_recovery import ArrayRecoveryService, RecoveryReview
     try:
         record = operations[previous['operation_id']]
-        root = operations[deployment['operation_id']]
+        root = proven_deployment_receipt(deployment, operations)
         auth = previous['authorized']
         expected_plan = dict(deployment['authorized'], other_pools=auth['backend_plan']['other_pools'])
         remaining = [s for s in sorted(auth['slots']) if auth['slots'][s]['attachment'] == 'DETACHED']
@@ -170,8 +169,6 @@ def _normal_completion_source(previous, operations, deployment):
             and digest(record['recovery_evidence']['recovery']) == digest(previous)
             and previous['source'] == auth['source']
             and root['status'] == 'SUCCEEDED' and digest(root['postcondition']) == digest(deployment)
-            and root['operation_type'] in {'StorageDeploymentService.deploy', 'StorageDeploymentService.continue_deployment',
-                                           'StorageDeploymentService.revise_deployment', 'StorageDeploymentService.finalize_deployment'}
             and deployment['status'] == 'COMPLETE' and deployment['stage'] == 'FINAL_VERIFIED'
             and auth['source']['deployment_digest'] == digest(deployment)
             and auth['backend_plan'] == expected_plan and auth['identities'] == deployment['identities']

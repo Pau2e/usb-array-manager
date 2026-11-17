@@ -3,6 +3,7 @@ import json
 
 from usb_array_manager.services.production_vhdx import ProductionError, digest, token
 from usb_array_manager.services.storage_layout import layout_for_plan
+from usb_array_manager.services.mode_change_receipts import proven_deployment_receipt
 
 OPERATION = 'ArrayRecoveryService.continue_recovery'
 STOP = 'Topology or storage jobs block recovery attachment.'
@@ -16,7 +17,7 @@ def verified_prefix(previous, operations, deployment):
         steps = record['steps']
         detached = [s for s in sorted(auth['slots']) if auth['slots'][s]['attachment'] == 'DETACHED']
         done = previous['actions']
-        root = operations[deployment['operation_id']]
+        root = proven_deployment_receipt(deployment, operations)
         expected_plan = dict(deployment['authorized'], other_pools=auth['backend_plan']['other_pools'])
         valid = (
             previous['status'] == 'RECOVERY REQUIRED' and previous['exception'] == STOP
@@ -25,8 +26,6 @@ def verified_prefix(previous, operations, deployment):
             and record['exception'] == STOP and record['postcondition'] is None
             and record['session_id'] == previous['session_id']
             and root['status'] == 'SUCCEEDED' and digest(root['postcondition']) == digest(deployment)
-            and root['operation_type'] in {'StorageDeploymentService.deploy', 'StorageDeploymentService.continue_deployment',
-                                           'StorageDeploymentService.revise_deployment', 'StorageDeploymentService.finalize_deployment'}
             and auth['backend_plan'] == expected_plan and auth['identities'] == deployment['identities']
             and auth['deployment_id'] == deployment['authorized']['deployment_id']
             and set(auth['slots']) == {'1','2','3','4'}
@@ -109,8 +108,9 @@ def require_recovery_job_profile(plan, jobs):
 def source_for_service(service):
     from usb_array_manager.services.mutation_receipts import MutationJournal
     from usb_array_manager.services.application_logging import operation_metadata
-    journal = MutationJournal(service.preparation.store.path.parent / 'mutation_operations.json').summary()
-    operations = journal['operations']
+    reader = MutationJournal(service.preparation.store.path.parent / 'mutation_operations.json')
+    journal = reader.summary()
+    operations = reader.load()['operations']
     if any(r['operation_type'] == OPERATION and r['steps'] and r['status'] != 'SUCCEEDED'
            and r['operation_id'] not in journal['resolved_operations'] for r in operations.values()):
         raise ProductionError('A continuation intent already exists; reconcile its outcome before further attachment.')

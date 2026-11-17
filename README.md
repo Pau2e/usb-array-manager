@@ -72,11 +72,22 @@ These fresh-plan estimates reserve 2 GiB per member. Windows must still prove
 supported capacity and the actual resulting geometry before formatting; an
 unsupported request stops without automatic resizing or mode fallback.
 
-This choice applies **only before creating a new array**. The existing M: array
-keeps its recorded Mirror layout and its selector stays locked. No conversion,
-removal or recreation command for existing arrays is included. Historical Mirror
-plans using the older capacity estimate remain readable through their original
+This selector applies **only before creating a new array**. An existing array
+keeps its recorded layout and its selector stays locked. Historical Mirror plans
+using the older capacity estimate remain readable through their original
 receipt-backed recovery paths; they are not new deployment choices.
+
+To change an existing array, use **Review changing layout (erases array)…** below
+the selector. Choose the other layout and review the exact existing volume,
+members and replacement plan. **All files on that array volume will be erased.**
+Copy needed files elsewhere, close programs and Explorer windows using the volume,
+acknowledge the erasure and type exactly `Confirm` in the separate final dialog.
+The reviewed action retains the four production VHDX files and the same pool,
+replaces its virtual disk and creates a new empty NTFS volume. The resulting
+drive letter may differ; use the final verified result. This does not migrate
+files or change layout in place. A busy volume, changed identity or unresolved
+history blocks execution. Partial failure preserves evidence and requires human
+review; no retry, rollback or pool recreation runs automatically.
 
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.

@@ -778,6 +778,8 @@ class StorageDeploymentService:
 
     def _revalidate_context(self, plan, runner, *, creating=False, allowed=None):
         self._pending(allowed)
+        from usb_array_manager.services.storage_mode_change import revalidate_mode_change_context
+        revalidate_mode_change_context(self, runner)
         binding = plan.get("finalization") or plan.get("revision") or plan.get("continuation")
         if binding and runner.boot_time() != binding["boot_time"]:
             raise DeploymentError("Windows boot changed after continuation review.")
@@ -805,6 +807,8 @@ class StorageDeploymentService:
         d["updated_at"] = now()
         d["events"].append(dict(at=d["updated_at"], stage=d["stage"], pending=d["pending_stage"], message=message))
         self.store.save(data)
+        if 'mode_change_authorization' in d:
+            self._mode_change_state_revision = data._revision
         safety_event("storage_deployment", result=d["status"], details=d)
         log(message)
 

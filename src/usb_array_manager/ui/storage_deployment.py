@@ -214,6 +214,7 @@ class DeploymentPage(QWidget):
     reattach_requested = Signal()
     attachment_resume_requested = Signal()
     log_recovery_requested = Signal()
+    mode_change_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -231,6 +232,15 @@ class DeploymentPage(QWidget):
         self.mode_selector.addItem("RAID0 / Simple (no redundancy)", "Simple")
         mode_row.addWidget(self.mode_selector, 1)
         layout.addLayout(mode_row)
+        self.mode_change_button = QPushButton("Review changing layout (erases array)…")
+        self.mode_change_button.setStyleSheet("color: #b00020;")
+        self.mode_change_button.setToolTip(
+            "Review replacing the exact existing virtual disk and NTFS volume. All files on that volume "
+            "will be erased. Backup acknowledgement and typing Confirm are required before any change."
+        )
+        self.mode_change_button.clicked.connect(self.mode_change_requested.emit)
+        self.mode_change_button.setEnabled(False)
+        layout.addWidget(self.mode_change_button)
         self.mode_description = QLabel()
         self.mode_description.setWordWrap(True)
         layout.addWidget(self.mode_description)
@@ -288,6 +298,7 @@ class DeploymentPage(QWidget):
         self.revisionable = False
         self.finalizable = False
         self.pool_missing = False
+        self.mode_change_available = False
         self._recorded_geometry = None
         self._recorded_layout = None
         self.mode_selector.currentIndexChanged.connect(self._mode_changed)
@@ -306,6 +317,7 @@ class DeploymentPage(QWidget):
         self.inspect_button.setEnabled(not busy)
         blocker = ("Recorded pool not discovered. Restore and revalidate the original attachments first."
                    if self.pool_missing else self.continuation_blocker)
+        self.mode_change_button.setEnabled(not busy and self.mode_change_available and not blocker)
         self.continue_button.setEnabled(not busy and self.continuable and not blocker)
         self.continue_button.setToolTip(blocker)
         self.revision_button.setEnabled(not busy and self.revisionable and not blocker)
@@ -335,7 +347,8 @@ class DeploymentPage(QWidget):
             else:
                 text = (f"Recorded layout: {geometry.get('resiliency', 'Unknown')} / "
                         f"{geometry.get('copies', 'Unknown')} data copies / {geometry.get('columns', 'Unknown')} columns / "
-                        f"{geometry.get('provisioning', 'Unknown')}. Layout changes do not apply to this existing array.")
+                        f"{geometry.get('provisioning', 'Unknown')}. The selector is for new arrays. "
+                        "Use the separate change review to erase this volume and create a new layout.")
             self.mode_description.setText(text)
             self.mode_description.setStyleSheet("")
         elif self.selected_mode() == "Simple":
@@ -384,6 +397,14 @@ class DeploymentPage(QWidget):
             self._recorded_layout = layout_for_plan(authorized)
         except ValueError:
             self._recorded_layout = None
+        self.mode_change_available = bool(
+            recorded and recorded.get("status") == "COMPLETE"
+            and recorded.get("stage") == "FINAL_VERIFIED"
+            and recorded.get("pending_stage") is None
+            and self._recorded_layout is not None
+            and result["status"] in {"COMPLETE", "RECORDED COMPLETE — live inspection required"}
+            and not result.get("blockers")
+        )
         self.revisionable = bool(
             recorded and recorded.get("status") == "RECOVERY REQUIRED"
             and self.selected_mode() == "Mirror"

@@ -6,6 +6,41 @@
 
 ### Current development checkpoint — 2026-11-17
 
+The user expanded the approved scope to a separately confirmed layout change for
+an existing completed array. The original selector remains locked; a new
+**Review changing layout (erases array)…** button opens a target choice, exact
+read-only review and a final unchecked backup/erase acknowledgement plus literal
+`Confirm`. This authorizes erasing the listed old virtual disk/NTFS volume and
+creating the new empty layout in the same proven pool, retaining all four owned
+production VHDX files. It does not preserve or migrate files from the old volume.
+
+Current physical/VHDX/native/pool/volume identities, trusted receipts and quiet
+storage jobs must be revalidated. A busy volume must block safe removal. Partial
+failure retains durable stage/identity evidence and requires manual review; no
+automatic retry, rollback, pool recreation or uncertain recovery resume is added.
+Confirmed success or failure receives one automatic read-only recovery check;
+cancelled reviews and tab switching dispatch no mutation or repeated inspection.
+
+The extension adds 64 distinct methods: 16 service, 13 native, 14 receipt and
+21 UI methods. Focused checks passed, including worker routing, both mode-change
+directions, interrupted stages, stale generation/state, final receipt failure and
+read-only permanent-log/diagnostic evidence. All 1379 distinct full-suite methods
+passed in three isolated groups (557/442/380). Critical Ruff, compilation and
+whitespace checks passed.
+The preceding 1315-method result below belongs to the earlier new-array feature.
+No real array mode change, production VHDX source write, detach or reboot is
+performed during development. Live acceptance must be separately human-approved
+after external backup of anything needed from the target volume.
+
+The real PC journal remained CLEAR with 25 operations and zero pending in a
+read-only compatibility check; its top-level JSON hashes stayed unchanged.
+Provider behavior after locked-volume offlining requires a human-controlled live
+test. Interrupted changes are not retried automatically. Embedded immutable
+history grows during repeated switches; two-direction mock acceptance does not
+prove unlimited switching or bounded journal growth.
+
+### Previous new-array layout checkpoint — 2026-11-17
+
 The user-approved extension selects Mirror or RAID0 / Simple for NEW arrays only.
 The existing M: array remains pinned to its recorded Mirror geometry. No existing
 array conversion, removal, pool recreation or member replacement workflow was

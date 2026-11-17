@@ -11,6 +11,7 @@ from usb_array_manager.services.production_vhdx import digest, ProductionError, 
 from usb_array_manager.services.state_file import StateFile, observe_state_files
 from usb_array_manager.services.storage_deployment import verify_observation
 from usb_array_manager.services.storage_layout import layout_for_plan
+from usb_array_manager.services.mode_change_receipts import proven_deployment_receipt
 
 
 @dataclass(frozen=True)
@@ -119,11 +120,15 @@ class ArrayRecoveryService:
     def _anchor(self, allowed=None):
         data = self.deployment.store.load()
         d = data['deployment']
-        journal = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json').summary()
+        journal_reader = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json')
+        journal = journal_reader.summary()
         receipt = journal['operations'].get(d['operation_id']) if d else None
         if (not d or d['status'] != 'COMPLETE' or d['stage'] != 'FINAL_VERIFIED'
                 or not receipt or receipt['status'] != 'SUCCEEDED' or digest(receipt['postcondition']) != digest(d)):
             raise ProductionError('Recovery requires the original proven successful deployment receipt.')
+        # Summary may project legacy pending messages for display. Generation
+        # bindings always refer to the original stored receipt bytes/values.
+        proven_deployment_receipt(d, journal_reader.load()['operations'])
         current = operation_metadata()['operation_id']
         if allowed:
             receipts = allowed.get('receipt_digests') or {allowed['operation_id']: allowed['receipt_digest']}
@@ -141,6 +146,8 @@ class ArrayRecoveryService:
         state = self.load()
         old = state['recovery']
         if old and old['operation_id'] != current:
+            if old['source'].get('deployment_digest') != digest(d):
+                blockers.append('Previous recovery evidence belongs to a different array generation; human review required.')
             record = journal['operations'].get(old['operation_id'])
             permitted = allowed and old['operation_id'] in receipts and digest(old) == allowed['recovery_digest']
             terminal = old['status'] == 'RECOVERED' or (old['status'] == 'LOGS RECOVERED'
@@ -485,8 +492,9 @@ class ArrayRecoveryService:
 
     def _completion_source(self):
         from usb_array_manager.services.recovery_completion import completion_source
-        journal = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json').summary()
-        source = completion_source(self.load()['recovery'], journal['operations'], self.deployment.store.load()['deployment'])
+        reader = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json')
+        journal = reader.summary()
+        source = completion_source(self.load()['recovery'], reader.load()['operations'], self.deployment.store.load()['deployment'])
         permitted = set(source['pending_operation_ids']) | {operation_metadata()['operation_id']}
         if any(r['operation_id'] not in permitted for r in journal['pending']):
             raise ProductionError('An unrelated incomplete mutation blocks access restoration.')
@@ -494,10 +502,11 @@ class ArrayRecoveryService:
 
     def _access_only_source(self, observed):
         from usb_array_manager.services.recovery_completion import access_only_source
-        journal = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json').summary()
+        reader = MutationJournal(self.preparation.store.path.parent / 'mutation_operations.json')
+        journal = reader.summary()
         if any(r['operation_id'] != operation_metadata()['operation_id'] for r in journal['pending']):
             raise ProductionError('An incomplete mutation blocks clean volume access restoration.')
-        return access_only_source(self.load()['recovery'], journal['operations'],
+        return access_only_source(self.load()['recovery'], reader.load()['operations'],
                                   self.deployment.store.load()['deployment'], observed)
 
     def _access_source(self, runner, *, access_only=False):

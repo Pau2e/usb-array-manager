@@ -40,6 +40,7 @@ function LetterOccupants($letter) {
     return @($rows | Sort-Object kind,id,address)
 }
 function ProvenAccessSnapshot {
+    $layout=LayoutProfile $plan
     AssertOtherPools $plan $ids.pool_id
     $s=Snapshot $plan $ids
     $v=$s.volume
@@ -50,7 +51,7 @@ function ProvenAccessSnapshot {
        (Key $v.partition_id) -cne (Key $ids.partition_id) -or
        [uint64]$v.size -lt ([uint64]$part.size-268435456) -or
        [uint64]$v.size -gt [uint64]$part.size -or [uint64]$v.free -gt [uint64]$v.size -or
-       [uint64]$s.mirror.footprint -lt (2*[uint64]$plan.size) -or
+       [uint64]$s.mirror.footprint -lt ($layout.copies*[uint64]$plan.size) -or
        [uint64]$s.mirror.footprint -gt [uint64](($plan.members.PSObject.Properties |
            ForEach-Object {[uint64]$_.Value.logical_bytes} | Measure-Object -Sum).Sum)){
         throw 'Existing healthy NTFS identity/geometry is unproven; access change forbidden'

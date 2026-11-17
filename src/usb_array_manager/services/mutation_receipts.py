@@ -116,6 +116,7 @@ class MutationJournal:
                          for pending in source['pending_operation_ids']})
         # Earlier MUTATING records retained their PRECHECK text. Present the
         # durable intent to diagnostics without rewriting historical evidence.
+        raw_operations = dict(operations)
         for identifier, record in operations.items():
             if (
                 record["status"] == "MUTATING"
@@ -139,6 +140,12 @@ class MutationJournal:
             if not any(r["operation_id"] == record["operation_id"] for r in pending):
                 pending.append(dict(record, evidence_error="Source recovery intent requires review of its original outcome."))
         for identifier, record in operations.items():
+            if record['operation_type'] == 'StorageModeChangeService.change' and record['status'] == 'SUCCEEDED':
+                from usb_array_manager.services.mode_change_receipts import validate_mode_change_receipt
+                try:
+                    validate_mode_change_receipt(record['postcondition'], raw_operations)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                    pending.append(dict(record, evidence_error='Array layout-change receipt or archived generation is untrusted.'))
             if record['operation_type'] == 'ArrayRecoveryService.restore_access' and record['status'] == 'SUCCEEDED':
                 source = access_completions.get(identifier)
                 if source is None or any(resolved.get(i) != identifier for i in source['pending_operation_ids']):
@@ -344,6 +351,7 @@ def controlled_mutation(function):
             "ArrayRecoveryService.continue_recovery",
             "ArrayRecoveryService.restore_access",
             "ArrayRecoveryService.recover_logs",
+            "StorageModeChangeService.change",
         }:
             raise StateError(
                 "Storage deployment evidence exists. Review deployment before changing host or production members."
