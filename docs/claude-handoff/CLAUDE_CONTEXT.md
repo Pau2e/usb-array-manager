@@ -1,6 +1,6 @@
 # USB Array Manager • paste into a new Claude session
 
-**Update, 15 December 2026:** the text below is dated 18 November. The active checkout is now `H:\UsbArray\USB_Array_Manager` at `development/v0.8.5` `36877ec` (the 24 November recovery fix). On 25 November the journal was CLEAR with 43 receipts and zero pending, all four original VHDXs were detached, M: was not exposed, and the status was READY TO REATTACH. The live state since then is unknown.
+**Update, 15 December 2026:** the text below is dated 18 November. The active checkout is now `H:\UsbArray\USB_Array_Manager`; the implementation checkpoint on `development/v0.8.5` is `36877ec` (the 24 November recovery fix). On 25 November the journal was CLEAR with 43 receipts and zero pending, all four original VHDXs were detached, M: was not exposed, and the status was READY TO REATTACH. The live state since then is unknown.
 
 Maintain the Windows USB Array Manager, Python 3.12 / PySide6. Source checkpoint is `development/v0.8.5`, `8c64e506c9b2b8aa4355e7deb08bf9a4b94b2abb`. The original checkout is `C:\Users\nawin\Documents\Codex\01_Projects\USB_Array_Manager`. The local remote-tracking main was v0.8.1. The reviewed Git bundle includes a documentation-only commit immediately after that implementation checkpoint. The ZIP also exposes source and tests for offline reading. With no repo or hardware access, treat the facts below as dated observations and request the relevant source or read-only diagnostic before recommending a change.
 

@@ -3,7 +3,7 @@
 > **Update, 15 December 2026.** The guide below is the dated 18 November handoff; its facts were true then. Since then:
 >
 > - The active checkout is `H:\UsbArray\USB_Array_Manager`. An older checkout still exists at `C:\Users\nawin\Documents\Codex\01_Projects\USB_Array_Manager`; do not develop there.
-> - `development/v0.8.5` is at `36877ec4a2d144b8893bac5b819fc83d45304b55`, the 24 November recovery fix for a reattachment interrupted by the final inventory timeout. Its parent is the handoff commit `0418071`.
+> - The implementation checkpoint on `development/v0.8.5` is `36877ec4a2d144b8893bac5b819fc83d45304b55`, the 24 November recovery fix for a reattachment interrupted by the final inventory timeout. Its parent is the handoff commit `0418071`.
 > - The Documents log path is a junction to `H:\UsbArray\logs`. Live state JSON and receipts remain under `C:\Users\nawin\Documents\USBArrayManager`.
 > - The last recorded inspection, on 25 November, found the journal CLEAR with 43 receipts and zero pending, all four original VHDXs detached, M: not exposed, and the status READY TO REATTACH. The live state since then is unknown. Run the read-only diagnostics first.
 > - Daily reports are under `H:\UsbArray\reports\daily`.
