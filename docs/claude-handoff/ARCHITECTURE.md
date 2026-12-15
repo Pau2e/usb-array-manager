@@ -30,5 +30,6 @@ Two fixed-provisioning profiles exist. Mirror uses two columns and two copies (R
 | v0.8.5 `1f1a102`, `06c07ed`, `da0e2ee`, `1f19653`, `49b05ca`, `e2dd9c5` | Completed-array restart recovery, navigation-loop fix, partial continuation, volume access, transaction-log recovery and one read-only follow-up after actions. |
 | `b754af0`, `9ccaa4b` | A selectable Simple profile for new deployments, followed by a separate human-confirmed change workflow for an existing volume. |
 | `5fadf0d`, `7f2e4d6`, `8c64e50` | Compatibility with native SHA-256 encoding, pooled-member mapping, locked-volume proof and narrowly scoped PC-only reconciliation of a stopped initial removal. |
+| `0418071`, `36877ec` | The 18 November handoff (documentation only), then GUI recovery of a verified reattachment interrupted by the final inventory timeout after a reboot, with one read-only recheck and no creation of storage objects. |
 
 Read [the v0.8.5 report](../v0.8.5-report.md) by section and date. Its final implementation snapshot precedes the subsequent successful real layout change. Earlier [v0.8.2](../v0.8.2-report.md), [v0.8.3](../v0.8.3-report.md) and [v0.8.4](../v0.8.4-report.md) reports preserve the rationale for diagnostics, ownership and deployment. The chronological [project state](../../PROJECT_STATE.md) also contains superseded “next” milestones.

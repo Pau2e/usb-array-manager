@@ -2,6 +2,8 @@
 
 **Read checkpoints by date.** The 18 November handoff inspection recorded a 96 GiB Simple stripe and a CLEAR journal with 28 receipts and zero pending operations. The earlier initial removal intent below was subsequently reconciled. For the observed IDs, timestamps and supporting receipts, see [Hardware evidence](docs/claude-handoff/HARDWARE_EVIDENCE.md). Run the read-only diagnostics before making a decision about the live array.
 
+**Latest recorded checkpoint — 25 November 2026.** A human-approved reattachment and separate access restoration succeeded on 24 November (receipts `95896aa134a34106b5af1133db1f8ef5` and `d4500f3e265e45929da556d408dc65dc`). A read-only inspection on 25 November then found all four original VHDXs detached again, the journal CLEAR with 43 receipts and zero pending, and the status READY TO REATTACH; the reason for the detachment was not established. The recovery fix is commit `36877ec` on `development/v0.8.5`. The active checkout is `H:\UsbArray\USB_Array_Manager`.
+
 ## Current version
 
 **v0.8.5 — restart / reconnect recovery**
