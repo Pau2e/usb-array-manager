@@ -265,6 +265,15 @@ class ModeChangeReceiptTests(unittest.TestCase):
                     with self.assertRaises(ProductionError):
                         validate_mode_change_receipt(result, operations)
 
+    def test_historical_layout_receipt_without_attachment_validator_keeps_its_original_binding(self):
+        auth = self.result['mode_change_authorization']
+        auth['code_hashes'].pop('attachment_reconciliation.py')
+        record = self.operations[self.result['operation_id']]
+        record['authorized_identity_snapshot']['review']['payload_json'] = json.dumps(auth)
+        record['steps'][0]['final_identity_proof'] = copy.deepcopy(auth)
+        refresh_terminal(self.result, self.operations)
+        validate_mode_change_receipt(self.result, self.operations)
+
     def test_final_state_and_io_result_must_both_be_verified(self):
         for status, io in (('RECOVERY REQUIRED', True), ('COMPLETE', False), ('COMPLETE', 1)):
             with self.subTest(status=status, io=io):

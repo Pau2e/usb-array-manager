@@ -3,7 +3,9 @@ import json
 import re
 
 from usb_array_manager.services.production_vhdx import ProductionError, digest, token
-from usb_array_manager.services.recovery_continuation import verified_prefix, require_recovery_job_profile
+from usb_array_manager.services.recovery_continuation import (
+    verified_prefix, require_recovery_job_profile, terminal_reattachment_without_letter,
+)
 from usb_array_manager.services.storage_layout import layout_for_plan
 from usb_array_manager.services.mode_change_receipts import proven_deployment_receipt
 
@@ -67,10 +69,16 @@ def access_only_source(previous, operations, deployment, observed):
         receipts = {identifier: digest(root)}
         if previous is not None:
             record = operations[previous['operation_id']]
-            valid = valid and (
-                previous['status'] == 'RECOVERED' and record['status'] == 'SUCCEEDED'
-                and record['operation_type'] in {'ArrayRecoveryService.recover', 'ArrayRecoveryService.continue_recovery', OPERATION}
-                and digest(record['postcondition']) == digest(previous))
+            if previous['status'] in {'MUTATING', 'RECOVERY REQUIRED'}:
+                from usb_array_manager.services.attachment_reconciliation import reconciliation_for
+                identifier, reconciliation = reconciliation_for(previous, operations, deployment)
+                receipts[identifier] = digest(reconciliation)
+            else:
+                valid = valid and (
+                    (previous['status'] == 'RECOVERED' or terminal_reattachment_without_letter(previous, operations))
+                    and record['status'] == 'SUCCEEDED'
+                    and record['operation_type'] in {'ArrayRecoveryService.recover', 'ArrayRecoveryService.continue_recovery', OPERATION}
+                    and digest(record['postcondition']) == digest(previous))
             receipts[previous['operation_id']] = digest(record)
     except (KeyError, TypeError, ValueError, RuntimeError, AttributeError):
         valid = False

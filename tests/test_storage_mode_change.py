@@ -5,8 +5,11 @@ import unittest
 from unittest.mock import patch
 
 import test_array_recovery as recovery_fixture
-from usb_array_manager.services.array_recovery import ArrayRecoveryService
+from usb_array_manager.services.array_recovery import (
+    ArrayRecoveryService, AttachmentReconciliationConfirmation, RecoveryConfirmation,
+)
 from usb_array_manager.services.mode_change_receipts import validate_mode_change_receipt
+from usb_array_manager.services.mode_change_reconciliation import ModeReconcileConfirmation
 from usb_array_manager.services.production_vhdx import ProductionError
 from usb_array_manager.services.state_file import StateFile
 from usb_array_manager.services.storage_deployment import STAGES
@@ -116,6 +119,76 @@ class ModeChangeTests(unittest.TestCase):
             self.assertEqual(current[key], old)
         self.assertEqual(self.journal.summary()['status'], 'CLEAR')
         self.assertEqual(self.recovery.inspect()['status'], 'RECOVERED')
+
+    def stop_simple_recovery_while_mounted(self):
+        simple = self.service.change(self.confirmation())
+        self.runner.native.attached.clear()
+        self.runner.environment = lambda: dict(subsystem_id=simple['authorized']['subsystem_id'],
+                                               pools=[copy.deepcopy(simple['observed']['pool'])])
+        review = self.recovery.review()
+
+        def time_out(_):
+            raise OSError('Provider query timed out after the last attachment.')
+
+        with patch.object(self.runner, 'change', time_out), self.assertRaises(OSError):
+            self.recovery.recover(RecoveryConfirmation(review, review.phrase))
+        return self.recovery.load()['recovery']['operation_id']
+
+    def reconcile_simple_recovery(self):
+        review = self.recovery.review_attachment_reconciliation()
+        return self.recovery.reconcile_attachments(AttachmentReconciliationConfirmation(review, review.phrase, True))
+
+    def test_mounted_reconciled_simple_layout_review_binds_both_receipts(self):
+        interrupted = self.stop_simple_recovery_while_mounted()
+        count = self.remove_count
+        with self.assertRaises(ProductionError):
+            self.service.review(mode='Mirror')
+        reconciled = self.reconcile_simple_recovery()
+        original = self.journal.load()['operations'][interrupted]
+        review = self.service.review(mode='Mirror')
+        ancestors = review.payload['source']['receipt_digests']
+        self.assertIn(interrupted, ancestors)
+        self.assertIn(reconciled['operation_id'], ancestors)
+        self.assertIn('attachment_reconciliation.py', review.payload['code_hashes'])
+        self.assertEqual(self.remove_count, count)
+        with self.assertRaises(ProductionError):
+            self.service.change(ModeChangeConfirmation(review, 'YES'))
+        self.assertEqual(self.remove_count, count)
+
+        # An interrupted layout attempt must still have its existing PC-only
+        # escape hatch when the original attachment history was reconciled.
+        with patch.object(self.runner, 'remove_existing', side_effect=OSError('Stopped before removal')):
+            with self.assertRaises(OSError):
+                self.service.change(self.confirmation('Mirror'))
+        repair = self.service.review_reconciliation()
+        self.service.reconcile(ModeReconcileConfirmation(repair, repair.phrase))
+        self.assertEqual(self.remove_count, count)
+        self.assertEqual(self.journal.summary()['status'], 'CLEAR')
+
+        result = self.service.change(self.confirmation('Mirror'))
+        self.assertEqual(result['previous_recovery']['operation_id'], interrupted)
+        self.assertEqual(result['authorized']['geometry']['resiliency'], 'Mirror')
+        operations = self.journal.load()['operations']
+        validate_mode_change_receipt(result, operations)
+        self.assertEqual(operations[interrupted], original)
+        self.assertEqual(self.journal.summary()['status'], 'CLEAR')
+
+        broken = copy.deepcopy(operations)
+        broken.pop(reconciled['operation_id'])
+        with self.assertRaises(ProductionError):
+            validate_mode_change_receipt(result, broken)
+
+    def test_mounted_reconciled_layout_confirmation_blocks_tampered_parent(self):
+        self.stop_simple_recovery_while_mounted()
+        reconciled = self.reconcile_simple_recovery()
+        confirmation = self.confirmation('Mirror')
+        count = self.remove_count
+        data = self.journal.load()
+        data['operations'][reconciled['operation_id']]['postcondition']['storage_changed'] = True
+        StateFile(self.journal.path).commit(data)
+        with self.assertRaises(ProductionError):
+            self.service.change(confirmation)
+        self.assertEqual(self.remove_count, count)
 
     def test_wrong_or_unchecked_confirmation_does_not_remove(self):
         review = self.service.review(mode='Simple')

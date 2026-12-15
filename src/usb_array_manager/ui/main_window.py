@@ -412,6 +412,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.array_recovery.disconnect_requested.connect(lambda: self._start_array_recovery('disconnect'))
         self._backend_tab.array_recovery.continue_requested.connect(lambda: self._start_array_recovery('continue_review'))
         self._backend_tab.array_recovery.access_requested.connect(lambda: self._start_array_recovery('access_review'))
+        self._backend_tab.array_recovery.reconciliation_requested.connect(lambda: self._start_array_recovery('reconcile_review'))
         self._backend_tab.array_recovery.log_review_requested.connect(lambda: self._start_array_recovery('log_review'))
         self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
         self._backend_tab.storage_deployment.attachment_resume_requested.connect(self._review_deployment_attachment_resume)
@@ -1393,7 +1394,8 @@ class MainWindow(QMainWindow):
         service = self._array_recovery_service
         function = {'inspect': service.inspect, 'review': service.review, 'disconnect': service.prepare_disconnect,
                     'continue_review': service.review_continuation, 'access_review': service.review_access,
-                    'log_review': service.review_logs}[action]
+                    'log_review': service.review_logs,
+                    'reconcile_review': service.review_attachment_reconciliation}[action]
         self._backend_tab.workflow_tabs.setCurrentWidget(self._backend_tab.array_recovery)
         self._start_deployment_worker('recovery_' + action, function)
 
@@ -1533,11 +1535,12 @@ class MainWindow(QMainWindow):
                 recovery_page.set_outcome(self._array_refresh_outcome)
                 self._operation_feedback.notify = False
                 self._operation_feedback.result(
-                    result['status'] in {'RECOVERED', 'LOGS RECOVERED'},
+                    result['status'] in {'RECOVERED', 'ACCESS REQUIRED', 'LOGS RECOVERED', 'RECONCILED'},
                     'Checking current status and next action…',
                 )
                 return
-            reviewing = action in {'recovery_review', 'recovery_continue_review', 'recovery_access_review','recovery_log_review'}
+            reviewing = action in {'recovery_review', 'recovery_continue_review', 'recovery_access_review',
+                                   'recovery_log_review', 'recovery_reconcile_review'}
             self._pending_array_recovery_review = result if reviewing else None
             if not reviewing:
                 recovery_page.set_result(result.get('result', result))
@@ -1691,6 +1694,7 @@ class MainWindow(QMainWindow):
                 self._set_storage_controls_busy(False)
             if confirmation is not None:
                 execute = (self._array_recovery_service.recover_logs if recovering_logs else
+                           self._array_recovery_service.reconcile_attachments if pending_recovery.payload.get('attachment_reconciliation') else
                            self._array_recovery_service.restore_access if pending_recovery.payload.get('completion') else
                            self._array_recovery_service.continue_recovery if pending_recovery.payload.get('continuation')
                            else self._array_recovery_service.recover)

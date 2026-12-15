@@ -12,7 +12,8 @@ import re
 from usb_array_manager.services.application_logging import operation_metadata
 from usb_array_manager.services.array_recovery import ArrayRecoveryService
 from usb_array_manager.services.mode_change_receipts import (
-    AUTH_KEYS, CODE_MODULES, LEGACY_CODE_MODULES, LEGACY_CONTROLLER_HASHES, _proofs, proven_deployment_receipt,
+    AUTH_KEYS, CODE_MODULES, PRE_ATTACHMENT_CODE_MODULES, _proofs, known_code_modules,
+    proven_deployment_receipt, validate_recovery_parent,
 )
 from usb_array_manager.services.mutation_receipts import MutationJournal, mutation_step, mutation_result
 from usb_array_manager.services.production_vhdx import ProductionError, digest
@@ -37,9 +38,6 @@ def interrupted_source(d, operations, recovery):
         step, = r['steps']
         StorageDeploymentService._validate_plan(auth['target_plan'])
         codes = auth['code_hashes']
-        known_codes = (set(codes) == set(CODE_MODULES) or (
-            set(codes) == set(LEGACY_CODE_MODULES)
-            and codes.get('storage_mode_change.py') in LEGACY_CONTROLLER_HASHES))
         valid = (
             d['status'] == 'RECOVERY REQUIRED' and d['stage'] == 'PRECHECK'
             and d['pending_stage'] == 'REMOVE_EXISTING_VIRTUAL_DISK'
@@ -49,7 +47,7 @@ def interrupted_source(d, operations, recovery):
             and r['status'] in {'MUTATING', 'NEEDS_REVIEW'} and r['postcondition'] is None
             and step['command'] == 'REMOVE_EXISTING_VIRTUAL_DISK' and step['result'] is None
             and _same(step['final_identity_proof'], auth)
-            and set(auth) == AUTH_KEYS and known_codes
+            and set(auth) == AUTH_KEYS and known_code_modules(codes)
             and all(type(v) is str and re.fullmatch('[0-9a-f]{64}', v) for v in codes.values())
             and _same(json.loads(r['authorized_identity_snapshot']['review']['payload_json']), auth)
             and r['authorized_identity_snapshot']['phrase'] == 'Confirm'
@@ -67,13 +65,7 @@ def interrupted_source(d, operations, recovery):
         )
         if r['status'] == 'NEEDS_REVIEW':
             valid = valid and bool(r.get('ended_at')) and _same(r['recovery_evidence']['deployment'], d)
-        if recovery is not None:
-            rr = operations[recovery['operation_id']]
-            valid = valid and (recovery['status'] == 'RECOVERED' and rr['status'] == 'SUCCEEDED'
-                               and rr['operation_type'] in {'ArrayRecoveryService.recover', 'ArrayRecoveryService.continue_recovery',
-                                                            'ArrayRecoveryService.restore_access'}
-                               and _same(rr['postcondition'], recovery)
-                               and recovery['source']['deployment_digest'] == digest(old))
+        validate_recovery_parent(recovery, operations, old, auth)
         if not valid:
             raise ProductionError('Stopped layout-change source is not an exact initial uncertain intent.')
         return dict(change_operation_id=d['operation_id'], change_receipt_digest=digest(r),
@@ -252,7 +244,7 @@ def validate_reconciliation(record, operations):
             and set(p['source']) == set(source) | {'state_revision', 'recovery_revision', 'receipt_digests'}
             and isinstance(p['source']['state_revision'], str) and bool(p['source']['state_revision'])
             and (p['source']['recovery_revision'] is None or isinstance(p['source']['recovery_revision'], str))
-            and set(p['code_hashes']) == set(CODE_MODULES) | {Path(__file__).name}
+            and set(p['code_hashes']) in (set(CODE_MODULES), set(PRE_ATTACHMENT_CODE_MODULES))
             and all(type(v) is str and re.fullmatch('[0-9a-f]{64}', v) for v in p['code_hashes'].values())
             and _same(p['interrupted_deployment']['previous_deployment'], old)
             and observed['status'] == 'RECOVERED' and not observed['blockers'] and not observed['history_blockers']

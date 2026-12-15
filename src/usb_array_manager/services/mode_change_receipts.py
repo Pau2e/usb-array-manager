@@ -23,7 +23,8 @@ LEGACY_CODE_MODULES = ('storage_mode_change.py', 'mode_change_receipts.py', 'sto
                 'mutation_receipts.py', 'array_recovery.py', 'recovery_completion.py',
                 'recovery_continuation.py', 'recovery_volume_access.py', 'production_windows.py',
                 'vhdx_write_target.py')
-CODE_MODULES = (*LEGACY_CODE_MODULES, 'mode_change_reconciliation.py')
+PRE_ATTACHMENT_CODE_MODULES = (*LEGACY_CODE_MODULES, 'mode_change_reconciliation.py')
+CODE_MODULES = (*PRE_ATTACHMENT_CODE_MODULES, 'attachment_reconciliation.py')
 # Released pre-reconciliation controller, with either repository line ending.
 # Historical evidence is accepted; fresh dispatch still binds all current files.
 LEGACY_CONTROLLER_HASHES = {
@@ -35,6 +36,28 @@ LEGACY_CONTROLLER_HASHES = {
 def _require(condition, message):
     if not condition:
         raise ProductionError('Mode-change receipt is untrusted: ' + message)
+
+
+def known_code_modules(codes):
+    return (set(codes) in (set(CODE_MODULES), set(PRE_ATTACHMENT_CODE_MODULES))
+            or (set(codes) == set(LEGACY_CODE_MODULES)
+                and codes.get('storage_mode_change.py') in LEGACY_CONTROLLER_HASHES))
+
+
+def validate_recovery_parent(recovery, operations, deployment, authorization):
+    """Require layout authorization to bind both saved recovery and its terminal proof."""
+    if recovery is None:
+        return
+    from usb_array_manager.services.attachment_reconciliation import terminal_recovery_parent
+
+    parent_id, parent = terminal_recovery_parent(recovery, operations, deployment)
+    receipt_digests = authorization['source']['receipt_digests']
+    _require(receipt_digests.get(recovery['operation_id']) == digest(operations[recovery['operation_id']])
+             and receipt_digests.get(parent_id) == digest(parent),
+             'the layout review did not bind the exact prior recovery and its terminal receipt.')
+    if parent_id != recovery['operation_id']:
+        _require(set(authorization['code_hashes']) == set(CODE_MODULES),
+                 'the layout review did not bind the attachment reconciliation validator.')
 
 
 def _same(left, right):
@@ -142,27 +165,14 @@ def validate_mode_change_receipt(deployment, operations, seen=None):
                      and HEX_DIGEST.fullmatch(checksum) is not None
                      and operation_id in operations and digest(operations[operation_id]) == checksum,
                      'a bound historical operation changed or disappeared.')
-        if old_recovery is not None:
-            recovery_id = old_recovery['operation_id']
-            recovery_record = operations[recovery_id]
-            _require(old_recovery['status'] == 'RECOVERED' and recovery_id in receipts
-                     and old_recovery['source']['deployment_digest'] == digest(previous)
-                     and recovery_record['status'] == 'SUCCEEDED'
-                     and recovery_record['operation_type'] in {
-                         'ArrayRecoveryService.recover', 'ArrayRecoveryService.continue_recovery',
-                         'ArrayRecoveryService.restore_access'}
-                     and _same(recovery_record['postcondition'], old_recovery),
-                     'prior recovery is incomplete or belongs to an unproven operation.')
+        validate_recovery_parent(old_recovery, operations, previous, auth)
         _require(isinstance(source['state_revision'], str) and bool(source['state_revision'])
                  and (source['recovery_revision'] is None
                       or (isinstance(source['recovery_revision'], str) and bool(source['recovery_revision'])))
                  and isinstance(auth['boot_time'], str) and bool(auth['boot_time'])
                  and isinstance(auth['observed_digest'], str)
                  and HEX_DIGEST.fullmatch(auth['observed_digest']) is not None
-                 and isinstance(auth['code_hashes'], dict) and (
-                     set(auth['code_hashes']) == set(CODE_MODULES) or (
-                         set(auth['code_hashes']) == set(LEGACY_CODE_MODULES)
-                         and auth['code_hashes'].get('storage_mode_change.py') in LEGACY_CONTROLLER_HASHES))
+                 and isinstance(auth['code_hashes'], dict) and known_code_modules(auth['code_hashes'])
                  and all(isinstance(name, str) and bool(name) and isinstance(checksum, str)
                          and HEX_DIGEST.fullmatch(checksum) is not None
                          for name, checksum in auth['code_hashes'].items()),

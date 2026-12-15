@@ -7,6 +7,8 @@ import traceback
 
 from usb_array_manager.services.application_logging import logged_callback, logged_operation, operation_metadata
 from usb_array_manager.services.array_recovery import ArrayRecoveryService
+from usb_array_manager.services.attachment_reconciliation import terminal_recovery_parent
+from usb_array_manager.services.mode_change_receipts import CODE_MODULES
 from usb_array_manager.services.host_preparation import now
 from usb_array_manager.services.mutation_receipts import (
     MutationJournal, controlled_mutation, mutation_result, require_current_receipt_revision,
@@ -19,14 +21,7 @@ from usb_array_manager.services.storage_layout import layout_for_mode, layout_fo
 
 OPERATION = 'StorageModeChangeService.change'
 REMOVE_STAGE = 'REMOVE_EXISTING_VIRTUAL_DISK'
-CODE_FILES = (
-    'storage_mode_change.py', 'mode_change_receipts.py', 'storage_mode_change_windows.py',
-    'storage_layout.py', 'storage_deployment.py', 'storage_deployment_windows.py',
-    'mutation_receipts.py', 'array_recovery.py', 'recovery_completion.py',
-    'recovery_continuation.py', 'recovery_volume_access.py', 'production_windows.py',
-    'vhdx_write_target.py',
-    'mode_change_reconciliation.py',
-)
+CODE_FILES = CODE_MODULES
 
 
 def code_hashes():
@@ -118,14 +113,14 @@ class StorageModeChangeService:
             raise ProductionError('Mode change requires the exact fully recovered healthy four-member array.')
         data, recovery = self.deployment.store.load(), self.recovery.load()
         old, previous = data['deployment'], recovery['recovery']
+        if (observed['recovery_revision'] != recovery._revision
+                or observed['source']['state_revision'] != data['_state_revision']
+                or observed['source']['deployment_digest'] != digest(old)):
+            raise ProductionError('Deployment or recovery state changed during layout inspection.')
         operations = self._journal().load()['operations']
         receipt = proven_deployment_receipt(old, operations)
         if previous is not None:
-            prior = operations.get(previous['operation_id']) or {}
-            if (previous['status'] != 'RECOVERED' or prior.get('status') != 'SUCCEEDED'
-                    or digest(prior.get('postcondition')) != digest(previous)
-                    or previous['source']['deployment_digest'] != digest(old)):
-                raise ProductionError('Prior recovery must have a successful receipt for this exact array generation.')
+            terminal_recovery_parent(previous, operations, old)
         if runner.no_storage_jobs() is not True:
             raise ProductionError('Active or unknown storage jobs block changing layout.')
         live = runner.mode_change_snapshot(observed['backend_plan'], dict(old, member_proof=observed['member_proof']))

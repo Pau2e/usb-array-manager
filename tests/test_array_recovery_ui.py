@@ -43,6 +43,12 @@ class RecoveryUiTests(unittest.TestCase):
             pool=dict(health='Healthy'),mirror=dict(health='Healthy'),volume=dict(filesystem='NTFS',health='Healthy',letter='Q'))))
         self.assertIn('Q:',page.summary.text())
         self.assertFalse(page.review_button.isEnabled())
+        page.set_result(dict(status='RECOVERY REQUIRED',slots={},blockers=['volume needs review'],
+            live=dict(pool=dict(health='Healthy'),mirror=dict(health='Healthy'),
+                      volume=dict(filesystem='NTFS',health='Warning',operational=['Scan Needed'],letter=''))))
+        self.assertIn('Scan Needed',page.summary.text())
+        self.assertIn('Drive-letter restoration is blocked until volume health is verified',page.summary.text())
+        self.assertFalse(page.access_button.isEnabled())
         page.set_result(dict(status='RECOVERED',slots={},blockers=[],live=None,disconnect=dict(executable=False)))
         self.assertIn('keep all USB members connected',page.summary.text())
 
@@ -95,6 +101,26 @@ class RecoveryUiTests(unittest.TestCase):
         page.set_result(dict(status='RECOVERY REQUIRED',slots={},blockers=['unproven'],live=None))
         self.assertFalse(page.access_button.isEnabled())
 
+    def test_restart_reattachment_requires_its_own_review_and_phrase(self):
+        review = RecoveryReview(json.dumps(dict(deployment_id='abcd1234', slots={},
+            identities=dict(pool_id='p', mirror_id='m', volume_id='v'), continuation=dict(after_reboot=True),
+            backend_plan=dict(geometry=dict(resiliency='Simple')))))
+        dialog = RecoveryDialog(review)
+        self.addCleanup(dialog.close)
+        dialog.phrase.setText(review.phrase)
+        self.assertFalse(dialog.execute.isEnabled())
+        dialog.acknowledge.setChecked(True)
+        self.assertTrue(dialog.execute.isEnabled())
+        dialog.phrase.setText('CONTINUE EXISTING ARRAY ABCD1234')
+        self.assertFalse(dialog.execute.isEnabled())
+        page = RecoveryPage()
+        self.addCleanup(page.close)
+        page.set_result(dict(status='RECOVERY REQUIRED', continuation_ready=True, reattach_after_reboot=True))
+        self.assertIn('after reboot', page.continue_button.text())
+        self.assertTrue(page.continue_button.isEnabled())
+        page.set_busy(True)
+        self.assertFalse(page.continue_button.isEnabled())
+
 
 class RecoveryWorkerUiTests(unittest.TestCase):
     def setUp(self):
@@ -106,6 +132,43 @@ class RecoveryWorkerUiTests(unittest.TestCase):
         self.review=RecoveryReview(json.dumps(dict(deployment_id='abcd1234',identities=dict(pool_id='p',mirror_id='m',volume_id='v'),slots={})))
         self.service.review.return_value=self.review
         self.window._array_recovery_service=self.service
+
+    def test_pc_reconciliation_has_separate_confirmation_then_one_access_inspection(self):
+        page = self.window._backend_tab.array_recovery
+        review = RecoveryReview(json.dumps(dict(
+            deployment_id='abcd1234', identities=dict(pool_id='p', mirror_id='d', volume_id='v'),
+            slots={}, attachment_reconciliation=dict(operation_id='stopped-attach'), live=dict(volume=dict(letter='')),
+            backend_plan=dict(size=96 * 1024**3, geometry=dict(
+                provisioning='Fixed', resiliency='Simple', columns=4, copies=1)))))
+        page.set_result(dict(status='RECOVERY REQUIRED', attachment_reconciliation_ready=True))
+        self.assertTrue(page.reconciliation_button.isEnabled())
+        self.assertFalse(page.access_button.isEnabled())
+        self.service.review_attachment_reconciliation.return_value = review
+        self.service.reconcile_attachments.return_value = dict(status='RECONCILED')
+        self.service.inspect.return_value = dict(status='ACCESS REQUIRED', access_ready=True,
+                                                volume_access=dict(target_letter='M'))
+
+        def approve(dialog):
+            self.assertFalse(dialog.acknowledge.isChecked())
+            dialog.phrase.setText(review.phrase)
+            self.assertFalse(dialog.execute.isEnabled())
+            dialog.acknowledge.setChecked(True)
+            self.assertTrue(dialog.execute.isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(RecoveryDialog, 'exec', approve):
+            page.reconciliation_button.click()
+            self.fixture.finish()
+        self.service.review_attachment_reconciliation.assert_called_once()
+        self.service.reconcile_attachments.assert_called_once()
+        self.service.inspect.assert_called_once()
+        self.assertFalse(page.reconciliation_button.isEnabled())
+        self.assertTrue(page.access_button.isEnabled())
+        self.assertIn('RECONCILED', page.outcome.text())
+        self.service.restore_access.assert_not_called()
+        self.service.recover.assert_not_called()
+        self.switch_tabs_rapidly()
+        self.service.inspect.assert_called_once()
 
     def test_completed_log_replay_rechecks_once_and_enables_attachment_without_manual_inspect(self):
         page=self.window._backend_tab.array_recovery

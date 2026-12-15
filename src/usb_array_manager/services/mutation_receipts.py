@@ -116,6 +116,13 @@ class MutationJournal:
         access_completions = validated_recovery_completions(operations)
         resolved.update({pending: identifier for identifier, source in access_completions.items()
                          for pending in source['pending_operation_ids']})
+        from usb_array_manager.services.attachment_reconciliation import (
+            OPERATION as attachment_reconciliation, resolved_attachment_reconciliations,
+        )
+        reconciled_attachments = resolved_attachment_reconciliations(operations)
+        resolved.update({source: record for source, record in reconciled_attachments.items() if source not in resolved})
+        verified_attachment_records = {record for source, record in reconciled_attachments.items()
+                                       if resolved[source] == record}
         # Earlier MUTATING records retained their PRECHECK text. Present the
         # durable intent to diagnostics without rewriting historical evidence.
         raw_operations = dict(operations)
@@ -134,7 +141,7 @@ class MutationJournal:
             if r["status"] not in TERMINAL and identifier not in resolved
         ]
         from usb_array_manager.services.array_log_recovery import validate_history
-        for record in validate_history(self.path.parent, operations):
+        for record in validate_history(self.path.parent, raw_operations, resolved):
             if not any(r['operation_id'] == record['operation_id'] for r in pending):
                 pending.append(dict(record,evidence_error='Existing-array VHDX log recovery is incomplete.'))
         if marker is not None and operations[marker["operation_id"]]["status"] != "SUCCEEDED":
@@ -142,6 +149,9 @@ class MutationJournal:
             if not any(r["operation_id"] == record["operation_id"] for r in pending):
                 pending.append(dict(record, evidence_error="Source recovery intent requires review of its original outcome."))
         for identifier, record in operations.items():
+            if (record['operation_type'] == attachment_reconciliation and record['status'] == 'SUCCEEDED'
+                    and identifier not in verified_attachment_records):
+                pending.append(dict(record, evidence_error='Attachment PC reconciliation evidence is untrusted.'))
             if record['operation_type'] == 'StorageModeChangeService.reconcile' and record['status'] == 'SUCCEEDED':
                 from usb_array_manager.services.mode_change_reconciliation import validate_reconciliation
                 try:
@@ -360,6 +370,7 @@ def controlled_mutation(function):
             "ArrayRecoveryService.recover",
             "ArrayRecoveryService.continue_recovery",
             "ArrayRecoveryService.restore_access",
+            "ArrayRecoveryService.reconcile_attachments",
             "ArrayRecoveryService.recover_logs",
             "StorageModeChangeService.change",
             "StorageModeChangeService.reconcile",

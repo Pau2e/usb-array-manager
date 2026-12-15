@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from usb_array_manager.services.application_logging import operation_metadata, safety_event
+from usb_array_manager.services.attachment_reconciliation import terminal_recovery_parent
 from usb_array_manager.services.deployment_log_recovery import (
     LogRecoveryReview, LogRecoveryConfirmation, validate_copy_proof, validate_replayed,
 )
@@ -48,7 +49,14 @@ class ArrayLogHistory:
         return data
 
 
-def validate_history(directory, operations):
+def _parent_binding(previous, operations, deployment):
+    if previous is None:
+        return None, digest(None)
+    identifier, record = terminal_recovery_parent(previous, operations, deployment, allow_logs=True)
+    return identifier, digest(record)
+
+
+def validate_history(directory, operations, resolved):
     """Pure receipt/marker checks; never open a production file or replay logs."""
     saved = ArrayLogHistory(directory).load()['operations']
     for identifier, r in operations.items():
@@ -79,10 +87,11 @@ def validate_history(directory, operations):
                      and [a['slot'] for a in marker['actions']] == ['1','2','3','4']
                      and [s['command'] for s in record['steps']] == ['ARRAY_REPLAY_LOG_SLOT_'+str(i) for i in range(1,5)])
             previous = marker['previous_recovery']
-            if previous:
-                parent = operations[source['previous_operation_id']]
-                valid = valid and (digest(parent) == source['previous_receipt_digest']
-                                   and parent['status'] == 'SUCCEEDED' and parent['postcondition'] == previous)
+            parent_id, parent_digest = _parent_binding(previous, operations, d)
+            valid = valid and (parent_id, parent_digest) == (
+                source['previous_operation_id'], source['previous_receipt_digest'])
+            if previous is not None and parent_id != previous['operation_id']:
+                valid = valid and resolved.get(previous['operation_id']) == parent_id
             prior={}
             for a, step in zip(marker['actions'], record['steps']):
                 member = p['backend_plan']['members'][a['slot']]
@@ -125,14 +134,16 @@ class ArrayLogRecovery:
         data, d, blockers, revision = s._anchor()
         if blockers:
             raise ProductionError('Unresolved earlier mutations block VHDX log preparation: ' + '; '.join(blockers))
-        operations = MutationJournal(s.path.parent/'mutation_operations.json').summary()['operations']
-        previous = s.load()['recovery']
-        parent = operations.get(previous['operation_id']) if previous else None
+        operations = MutationJournal(s.path.parent/'mutation_operations.json').load()['operations']
+        state = s.load()
+        if state._revision != revision:
+            raise ProductionError('Array recovery state changed during log preparation.')
+        previous = state['recovery']
+        parent_id, parent_digest = _parent_binding(previous, operations, d)
         return dict(deployment_digest=digest(d), deployment_receipt_digest=digest(operations[d['operation_id']]),
                     deployment_revision=data['_state_revision'], fingerprints=s.deployment._fingerprints(),
                     recovery_revision=revision, previous_recovery_digest=digest(previous),
-                    previous_operation_id=previous['operation_id'] if previous else None,
-                    previous_receipt_digest=digest(parent)), d, previous
+                    previous_operation_id=parent_id, previous_receipt_digest=parent_digest), d, previous
 
     def _check(self, plan, runner, recovered, *, started=None):
         s = self.service
@@ -150,10 +161,13 @@ class ArrayLogRecovery:
             if digest(d) != plan['source']['deployment_digest'] or s.deployment._fingerprints() != plan['source']['fingerprints']:
                 raise ProductionError('Original array deployment context changed during log replay.')
             from usb_array_manager.services.mutation_receipts import MutationJournal
-            operations=MutationJournal(s.path.parent/'mutation_operations.json').summary()['operations']
-            parent=operations.get(plan['source']['previous_operation_id'])
+            operations = MutationJournal(s.path.parent/'mutation_operations.json').load()['operations']
+            previous = state['recovery']['previous_recovery']
+            parent_id, parent_digest = _parent_binding(previous, operations, d)
             if (digest(operations.get(d['operation_id'])) != plan['source']['deployment_receipt_digest']
-                    or digest(parent) != plan['source']['previous_receipt_digest']):
+                    or digest(previous) != plan['source']['previous_recovery_digest']
+                    or parent_id != plan['source']['previous_operation_id']
+                    or parent_digest != plan['source']['previous_receipt_digest']):
                 raise ProductionError('Original array receipt history changed during log replay.')
         if (d['authorized'] != plan['backend_plan'] or runner.boot_time() != plan['boot_time']
                 or runner.environment() != plan['environment'] or runner.no_storage_jobs() is not True):
