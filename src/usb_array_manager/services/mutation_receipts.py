@@ -121,8 +121,12 @@ class MutationJournal:
         )
         reconciled_attachments = resolved_attachment_reconciliations(operations)
         resolved.update({source: record for source, record in reconciled_attachments.items() if source not in resolved})
-        verified_attachment_records = {record for source, record in reconciled_attachments.items()
-                                       if resolved[source] == record}
+        # A reconciliation is trusted only if it resolves every stopped receipt it names.
+        claimed = {}
+        for source, record in reconciled_attachments.items():
+            claimed.setdefault(record, []).append(source)
+        verified_attachment_records = {record for record, sources in claimed.items()
+                                       if all(resolved[source] == record for source in sources)}
         # Earlier MUTATING records retained their PRECHECK text. Present the
         # durable intent to diagnostics without rewriting historical evidence.
         raw_operations = dict(operations)
@@ -240,7 +244,6 @@ def resolved_continuations(operations):
 
 
 def resolved_revisions(operations, *, log_marker=None):
-    from usb_array_manager.services.production_vhdx import digest
     from usb_array_manager.services.storage_deployment import StorageDeploymentService, DeploymentReview, verify_observation
 
     resolved = {}

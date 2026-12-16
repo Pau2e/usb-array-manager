@@ -12,6 +12,7 @@ from test_recovery_continuation import job
 from usb_array_manager.services.array_recovery import (
     ArrayRecoveryService, AttachmentReconciliationConfirmation, RecoveryConfirmation,
 )
+from usb_array_manager.services.attachment_reconciliation import resolved_attachment_reconciliations
 from usb_array_manager.services.deployment_log_recovery import LogRecoveryConfirmation
 from usb_array_manager.services.mutation_receipts import Receipt
 from usb_array_manager.services.state_file import StateError, StateFile
@@ -274,6 +275,105 @@ class SimpleArrayRecoveryTests(unittest.TestCase):
             self.service.continue_recovery(confirmation)
         self.assertEqual(self.runner.mutations[len(before):], ['ATTACH_SLOT_1'])
         self.assertNotIn(source, self.fixture.journal.summary()['resolved_operations'])
+
+    def time_out_inventory(self, times):
+        """Time out the next `times` inventory queries made with all four members attached."""
+        original = self.service.production.detector
+        count = dict(timeouts=0)
+
+        def inventory():
+            if len(self.runner.native.attached) == 4 and count['timeouts'] < times:
+                count['timeouts'] += 1
+                try:
+                    raise subprocess.TimeoutExpired('mock-inventory', 20)
+                except subprocess.TimeoutExpired as error:
+                    raise DeviceDetectionError('The Windows device query did not finish within 20 seconds.') from error
+            return original()
+
+        self.service.production.detector = inventory
+        return count, original
+
+    def test_reboot_reattachment_rechecks_a_timeout_while_awaiting_quiet_jobs(self):
+        source, _ = self.reboot_after_interrupted_attachments()
+        confirmation = self.confirmation(continuing=True)
+        busy = [True]
+        self.runner.no_storage_jobs = lambda: not (len(self.runner.native.attached) == 4 and busy[0])
+        before = list(self.runner.mutations)
+        # The first final check succeeds with busy jobs; the wait-loop recheck times out once.
+        calls = dict(n=0)
+        original = self.service.production.detector
+
+        def inventory():
+            if len(self.runner.native.attached) == 4:
+                calls['n'] += 1
+                if calls['n'] == 2:
+                    busy[0] = False
+                    try:
+                        raise subprocess.TimeoutExpired('mock-inventory', 20)
+                    except subprocess.TimeoutExpired as error:
+                        raise DeviceDetectionError('The Windows device query did not finish within 20 seconds.') from error
+            return original()
+
+        self.service.production.detector = inventory
+        with patch('usb_array_manager.services.array_recovery.time.sleep'):
+            result = self.service.continue_recovery(confirmation)
+        self.assertGreaterEqual(calls['n'], 3)
+        self.assertEqual(result['status'], 'ACCESS REQUIRED')
+        self.assertEqual(self.runner.mutations[len(before):], [f'ATTACH_SLOT_{i}' for i in range(1, 5)])
+        self.assertEqual(self.fixture.journal.summary()['resolved_operations'][source], result['operation_id'])
+
+    def test_reboot_reattachment_stopped_by_repeated_timeout_is_reconciled_on_the_pc(self):
+        source, _ = self.reboot_after_interrupted_attachments()
+        letter = self.install_access_adapter()
+        journal = self.fixture.journal
+        original_source = journal.load()['operations'][source]
+        confirmation = self.confirmation(continuing=True)
+        before = list(self.runner.mutations)
+        count, original = self.time_out_inventory(2)
+        with self.assertRaisesRegex(DeviceDetectionError, 'did not finish within 20 seconds'):
+            self.service.continue_recovery(confirmation)
+        self.assertEqual(count['timeouts'], 2)
+        self.service.production.detector = original
+        stopped = self.service.load()['recovery']['operation_id']
+        self.assertNotEqual(stopped, source)
+        self.assertEqual(self.runner.mutations[len(before):], [f'ATTACH_SLOT_{i}' for i in range(1, 5)])
+        self.assertEqual({r['operation_id'] for r in journal.summary()['pending']}, {source, stopped})
+        # A second continuation is never offered for the stopped reattachment.
+        with self.assertRaises(ProductionError):
+            self.service.review_continuation()
+        with self.assertRaisesRegex(ProductionError, 'reviewed PC reconciliation'):
+            stopped_attachment_source(self.service.load()['recovery'], journal.load()['operations'], self.deployed)
+
+        inspection = self.service.inspect()
+        self.assertEqual(inspection['status'], 'RECOVERY REQUIRED')
+        self.assertFalse(inspection.get('access_ready', False))
+        self.assertTrue(inspection['attachment_reconciliation_ready'], inspection)
+        review = self.service.review_attachment_reconciliation()
+        self.assertEqual(review.payload['attachment_reconciliation']['pending_operation_ids'], [source, stopped])
+        self.assertIn('Also resolves the original stopped recovery: ' + source, review.describe())
+        storage = list(self.runner.mutations)
+        result = self.service.reconcile_attachments(AttachmentReconciliationConfirmation(review, review.phrase, True))
+        self.assertFalse(result['storage_changed'])
+        self.assertEqual(self.runner.mutations, storage)
+        summary = journal.summary()
+        self.assertEqual(summary['status'], 'CLEAR')
+        self.assertEqual(summary['resolved_operations'][source], result['operation_id'])
+        self.assertEqual(summary['resolved_operations'][stopped], result['operation_id'])
+        self.assertEqual(journal.load()['operations'][source], original_source)
+
+        operations = journal.load()['operations']
+        tampered = copy.deepcopy(operations)
+        tampered[stopped]['steps'][0]['result']['command_result']['attached'] = 1
+        self.assertEqual(resolved_attachment_reconciliations(tampered), {})
+        tampered = copy.deepcopy(operations)
+        tampered[stopped]['steps'][0]['final_identity_proof']['boot_time'] = 'another-boot'
+        self.assertEqual(resolved_attachment_reconciliations(tampered), {})
+
+        self.assertTrue(self.service.inspect()['access_ready'])
+        access = self.service.review_access()
+        self.assertEqual(self.service.restore_access(RecoveryConfirmation(access, access.phrase))['status'], 'RECOVERED')
+        self.assertEqual(self.runner.mutations, storage + ['RESTORE_LETTER_' + letter])
+        self.assertEqual(journal.summary()['status'], 'CLEAR')
 
     def test_pc_attachment_reconciliation_then_existing_access_restores_simple(self):
         source = self.interrupted_attachments()

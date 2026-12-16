@@ -11,12 +11,31 @@ from usb_array_manager.services.storage_layout import layout_for_plan
 OPERATION = 'ArrayRecoveryService.reconcile_attachments'
 COMMAND = 'RECONCILE_ATTACHMENT_PC_HISTORY'
 NORMAL_RECOVERY = 'ArrayRecoveryService.recover'
+CONTINUATION = 'ArrayRecoveryService.continue_recovery'
 SLOTS = {'1', '2', '3', '4'}
 
 
 def require(condition, message):
     if not condition:
         raise ProductionError(message)
+
+
+def pending_operation_ids(source):
+    """Stopped receipts one reconciliation resolves; older sources name only one."""
+    return source.get('pending_operation_ids', [source['operation_id']])
+
+
+def _reboot_parent(previous, operations, deployment):
+    """A stopped reattachment after reboot must bind its exact verified source."""
+    from usb_array_manager.services.recovery_continuation import stopped_attachment_source
+
+    parent = previous['continued_from']
+    require(isinstance(parent, dict) and parent.get('after_reboot') is True
+            and previous['authorized'].get('continuation') == parent
+            and digest(previous['deployment_snapshot']) == digest(deployment)
+            and stopped_attachment_source(previous['previous_recovery'], operations, deployment) == parent,
+            'The stopped reattachment after reboot is not bound to its verified source.')
+    return parent
 
 
 def original_proof(member, proof):
@@ -38,10 +57,15 @@ def interrupted_source(previous, operations, deployment):
     """Check every original intent without inferring the result of a dispatch."""
     from usb_array_manager.services.array_recovery import ArrayRecoveryService, RecoveryReview
     from usb_array_manager.services.recovery_completion import _same_proofs
+    from usb_array_manager.services.recovery_continuation import require_recovery_job_profile
 
     try:
         identifier = previous['operation_id']
         record = operations[identifier]
+        # A reattachment after reboot that stopped on a final-inventory timeout
+        # is resolved here too, never by another continuation.
+        reboot = record['operation_type'] == CONTINUATION
+        parent = _reboot_parent(previous, operations, deployment) if reboot else None
         root = proven_deployment_receipt(deployment, operations)
         auth = previous['authorized']
         plan = deployment['authorized']
@@ -52,7 +76,7 @@ def interrupted_source(previous, operations, deployment):
         actions = previous['actions']
         require(
             layout_for_plan(plan).resiliency == 'Simple'
-            and record['operation_type'] == NORMAL_RECOVERY
+            and record['operation_type'] in {NORMAL_RECOVERY, CONTINUATION}
             and record['status'] in {'MUTATING', 'NEEDS_REVIEW'} and record['postcondition'] is None
             and record['authorization_result'] == 'VALIDATED_BY_PRODUCTION_SERVICE'
             and all(record[k] == previous[k] for k in ('operation_id', 'session_id', 'app_version', 'git_revision'))
@@ -63,7 +87,8 @@ def interrupted_source(previous, operations, deployment):
             and auth['deployment_id'] == plan['deployment_id']
             and isinstance(auth['boot_time'], str) and auth['boot_time']
             and auth['status'] == 'READY TO REATTACH' and not auth['blockers'] and not auth['history_blockers']
-            and not any(k in auth for k in ('continuation', 'completion', 'attachment_reconciliation'))
+            and not any(k in auth for k in ('completion', 'attachment_reconciliation'))
+            and ('continuation' in auth) == reboot
             and auth['binding'] == ArrayRecoveryService._binding(auth)
             and digest(json.loads(record['authorized_identity_snapshot']['review']['payload_json'])) == digest(auth)
             and record['authorized_identity_snapshot']['phrase'] == RecoveryReview(json.dumps(auth)).phrase
@@ -72,6 +97,11 @@ def interrupted_source(previous, operations, deployment):
             and [a['slot'] for a in actions] == detached[:len(actions)]
             and len(detached) - 1 <= len(actions) <= len(detached),
             'The stopped operation is not an exact normal Simple attachment chain.')
+        if reboot:
+            require_recovery_job_profile(plan, auth['recovery_jobs'])
+            require(auth['continuation'] == parent and not attached and auth['pool_present'] is False
+                    and auth['boot_time'] != parent['boot_time'] and 'log_prepared' not in auth,
+                    'The stopped reattachment did not start from four detached originals on a new boot.')
         if record['status'] == 'NEEDS_REVIEW':
             require(previous['status'] == 'RECOVERY REQUIRED' and record['ended_at']
                     and record['exception'] == previous['exception']
@@ -113,8 +143,14 @@ def interrupted_source(previous, operations, deployment):
             require(len(matches) == 1, 'Original VHDX log preparation history is unproven.')
             key, log = matches[0]
             receipts[key] = digest(log)
-        return dict(operation_id=identifier, receipt_digests=receipts, recovery_digest=digest(previous),
-                    deployment_digest=digest(deployment), deployment_receipt_digest=digest(root))
+        source = dict(operation_id=identifier, receipt_digests=receipts, recovery_digest=digest(previous),
+                      deployment_digest=digest(deployment), deployment_receipt_digest=digest(root))
+        if reboot:
+            # The original stopped recovery stays pending until its continuation
+            # succeeds, so this record resolves both receipts together.
+            receipts.update(parent['receipt_digests'])
+            source['pending_operation_ids'] = [parent['operation_id'], identifier]
+        return source
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise ProductionError('Interrupted attachment evidence is incomplete.') from error
 
@@ -142,8 +178,8 @@ def collect(service, runner, *, inspection=None):
     source = interrupted_source(previous, operations, deployment)
     current = operation_metadata()['operation_id']
     pending = [r for r in journal['pending'] if r['operation_id'] != current]
-    require(len(pending) == 1 and pending[0]['operation_id'] == source['operation_id']
-            and not pending[0].get('evidence_error'),
+    require(sorted(r['operation_id'] for r in pending) == sorted(pending_operation_ids(source))
+            and not any(r.get('evidence_error') for r in pending),
             'Reconciliation requires exactly the current stopped recovery and no other pending mutation.')
     require(service.preparation.elevated() is True and runner.no_storage_jobs() is True,
             'Administrator rights and quiet storage jobs are required for PC reconciliation.')
@@ -209,6 +245,7 @@ def validate_receipt(record, operations, deployment):
 
 
 def resolved_attachment_reconciliations(operations):
+    """Map each stopped receipt to the one terminal reconciliation that resolves it."""
     candidates = {}
     for identifier, record in operations.items():
         if record['operation_type'] == OPERATION and record['status'] == 'SUCCEEDED':
@@ -216,8 +253,11 @@ def resolved_attachment_reconciliations(operations):
                 source = validate_receipt(record, operations, record['postcondition']['deployment_snapshot'])
             except (RuntimeError, ValueError, TypeError, KeyError):
                 continue
-            candidates.setdefault(source['operation_id'], []).append(identifier)
-    return {source: receipts[0] for source, receipts in candidates.items() if len(receipts) == 1}
+            for pending in pending_operation_ids(source):
+                candidates.setdefault(pending, []).append(identifier)
+    # A receipt that conflicts on any stopped operation resolves none of them.
+    conflicted = {r for receipts in candidates.values() if len(receipts) > 1 for r in receipts}
+    return {pending: receipts[0] for pending, receipts in candidates.items() if receipts[0] not in conflicted}
 
 
 def reconciliation_for(previous, operations, deployment):
@@ -243,7 +283,8 @@ def terminal_recovery_parent(previous, operations, deployment, *, allow_logs=Fal
     if previous['status'] in {'MUTATING', 'RECOVERY REQUIRED'}:
         return reconciliation_for(previous, operations, deployment)
     identifier = previous['operation_id']
-    record = operations[identifier]
+    record = operations.get(identifier)
+    require(isinstance(record, dict), 'Prior recovery must have a successful receipt for this exact array generation.')
     if allow_logs and previous['status'] == 'LOGS RECOVERED':
         valid_type = record['operation_type'] == 'ArrayRecoveryService.recover_logs'
     elif previous['status'] == 'ACCESS REQUIRED':

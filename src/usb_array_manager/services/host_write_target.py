@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import json
 import re
-import subprocess
 from pathlib import Path
 
 from usb_array_manager.services.application_logging import logged_operation, run_logged, safety_failure

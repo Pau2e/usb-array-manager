@@ -74,10 +74,12 @@ def verified_prefix(previous, operations, deployment):
 def stopped_attachment_source(previous, operations, deployment):
     if previous.get('exception') != FINAL_INVENTORY_TIMEOUT:
         return verified_prefix(previous, operations, deployment)
-    from usb_array_manager.services.attachment_reconciliation import interrupted_source, SLOTS
+    from usb_array_manager.services.attachment_reconciliation import NORMAL_RECOVERY, interrupted_source, SLOTS
 
     source = interrupted_source(previous, operations, deployment)
     record = operations[source['operation_id']]
+    if record['operation_type'] != NORMAL_RECOVERY:
+        raise ProductionError('A stopped reattachment after reboot is resolved by reviewed PC reconciliation, not another continuation.')
     if (previous['status'] != 'RECOVERY REQUIRED' or record['status'] != 'NEEDS_REVIEW'
             or (set(previous['authorized']['member_proof']) | {a['slot'] for a in previous['actions']}) != SLOTS
             or any(step['result'] is None for step in record['steps'])):

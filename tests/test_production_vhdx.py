@@ -129,6 +129,10 @@ class FakeProductionRunner:
 
 class ProductionVhdxTests(unittest.TestCase):
     def setUp(self):
+        # Fake members use real-looking letters; the checkout's own drive must not block them.
+        patcher = patch("usb_array_manager.services.raid_backend.running_application_drives", return_value=frozenset())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

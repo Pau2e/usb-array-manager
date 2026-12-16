@@ -187,6 +187,15 @@ class WindowsStorageSpacesBackend(RaidBackend):
         )
 
 
+def running_application_drives() -> frozenset[str]:
+    """Drives holding this code, its interpreter, launcher or working folder."""
+    return frozenset(
+        Path(value).drive.casefold() for value in
+        (__file__, sys.executable, sys.argv[0], str(Path.cwd()))
+        if Path(value).drive
+    )
+
+
 class VhdxStorageSpacesBackend(RaidBackend):
     """Evaluate file-backed virtual disks while preserving physical USB data."""
 
@@ -239,11 +248,7 @@ class VhdxStorageSpacesBackend(RaidBackend):
             and current == self._production_snapshot
         )
         if application_drives is None:
-            application_drives = frozenset(
-                Path(value).drive.casefold() for value in
-                (__file__, sys.executable, sys.argv[0], str(Path.cwd()))
-                if Path(value).drive
-            )
+            application_drives = running_application_drives()
         return plan_production(plan, selected, blockers, proven,
                                application_drives=application_drives)
 

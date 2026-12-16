@@ -75,6 +75,8 @@ class RecoveryReview:
                      'Storage jobs are quiet.',
                      'Current drive letter: ' + (p['live']['volume']['letter'] or '(none)'),
                      'Interrupted operation: ' + source['operation_id'],
+                     *(['Also resolves the original stopped recovery: ' + source['pending_operation_ids'][0]]
+                       if 'pending_operation_ids' in source else []),
                      'Pool: ' + p['identities']['pool_id'], object_name + ': ' + p['identities']['mirror_id'],
                      'Volume: ' + p['identities']['volume_id'],
                      *[f"Slot {s}: {r['attachment']} — {r['path']}" for s, r in p['slots'].items()],
@@ -436,6 +438,16 @@ class ArrayRecoveryService:
             raise ProductionError('Continuation source changed after review.')
         return self._execute(confirmation, log, allowed=source)
 
+    def _observe_after_attach(self, runner, allowed, log):
+        """Read-only inventory after attachment: one recheck per query timeout, never a repeated attach."""
+        try:
+            return self._observe(runner, allowed)
+        except DeviceDetectionError as error:
+            if not isinstance(error.__cause__, subprocess.TimeoutExpired):
+                raise
+            log('Final Windows inventory timed out. Rechecking read-only once; no attachment is repeated.')
+            return self._observe(runner, allowed)
+
     def _execute(self, confirmation, log, *, allowed=None):
         if not isinstance(confirmation, RecoveryConfirmation):
             raise ProductionError('Separate human recovery confirmation is required.')
@@ -516,13 +528,7 @@ class ArrayRecoveryService:
                     StateFile(self.path).commit(state)
                     mutation_result(dict(slot=slot, attached=True), proof)
                     log('Slot ' + slot + ': existing production attachment verified.')
-                try:
-                    final = self._observe(runner, allowed)
-                except DeviceDetectionError as error:
-                    if not isinstance(error.__cause__, subprocess.TimeoutExpired):
-                        raise
-                    log('Final Windows inventory timed out. Rechecking read-only once; no attachment is repeated.')
-                    final = self._observe(runner, allowed)
+                final = self._observe_after_attach(runner, allowed, log)
                 ready_states = {'RECOVERED', 'ACCESS REQUIRED'} if after_reboot else {'RECOVERED'}
                 if allowed:
                     # Bounded observation only. Windows owns its background job;
@@ -534,7 +540,7 @@ class ArrayRecoveryService:
                             raise ProductionError('Original member proof changed while awaiting final recovery verification.')
                         log('Waiting for Windows background synchronization; read-only verification ' + str(attempt + 1) + '/6.')
                         time.sleep(1)
-                        final = self._observe(runner, allowed)
+                        final = self._observe_after_attach(runner, allowed, log)
                     if runner.no_storage_jobs() is not True:
                         raise ProductionError('Existing Windows storage job has not reached a proven successful terminal state.')
                     if any(not self._same_attachment(p, final['member_proof'].get(s)) for s, p in allowed['preserved'].items()) or any(
