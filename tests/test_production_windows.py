@@ -148,6 +148,11 @@ class NativeProductionAdapterTests(unittest.TestCase):
         self,
     ):
         self.assertEqual(str(image_path(PATH)), PATH)
+        generated = PATH.replace(".vhdx", "-" + "a" * 32 + ".vhdx")
+        self.assertEqual(str(image_path(generated)), generated)
+        for suffix in ("-short", "-../foreign", "-" + "A" * 32):
+            with self.assertRaises(ProductionError):
+                image_path(PATH.replace(".vhdx", suffix + ".vhdx"))
         for path in (
             r"J:\USBArrayManager\slot1.vhdx",
             r"\\server\share\slot1.vhdx",
@@ -227,15 +232,16 @@ function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) proc
     def test_frozen_probe_backend_and_formatting_sources_unchanged(self):
         root = Path(__file__).resolve().parents[1] / "src/usb_array_manager/services"
         expected = {
-            # Verified Windows GPT initialization may yield an MSR. The only
-            # format target is the new Basic Data partition on the owned VHDX.
-            "vhdx_probe.py": "C64420920BA615854B46B56A724CDE65A3634602F17B6A4EFB06FFC127659155",
+            # v0.8.2 adds observation decorators to two existing VHDX guards.
+            # Their checks and all storage commands retain their v0.8.1 bodies.
+            "vhdx_probe.py": "750A91301FB4123B0B22CB294A7C64C1A960242DDB410EB6BFAC7B5D3A3E6192",
             # Simultaneous native detach ownership and durable member receipts.
             # Creation, 8192 MiB sizing and CanPool behavior remain pinned.
             "vhdx_together.py": "41E0D9921D77F65283C13D6CA684801538DCB8142F3B30E0FC8CA7E446B06892",
             "raid_backend.py": "4B9E2E567AB9A90D4D1DA6D1F2FCB97531F1A2C721FD505B1D791AC666D69F8D",
-            "host_preparation.py": "C5F6099B4B5A354D88A0E78435447C9072E975B078B329354835C5D36274F576",
+            "host_preparation.py": "F13E0AF06AE42DB793BBE7C3880F6A47096A1FFB7411BA10B2C6BB5834F6BAF8",
         }
+        # v0.8.3 adds durable receipts, cleanup gating and final host reinspection.
         # Pin the reviewed source bytes, including the lifecycle and logging
         # boundaries; other backend/host-formatting checkpoints are unchanged.
         for name, sha in expected.items():

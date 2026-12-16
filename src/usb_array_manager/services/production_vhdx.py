@@ -10,15 +10,20 @@ import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from usb_array_manager.services.application_logging import logged_operation, logged_callback
+from usb_array_manager import __version__
+
+from usb_array_manager.services.application_logging import logged_operation, logged_callback, safety_event, safety_failure
 
 from usb_array_manager.services.host_preparation import host_key, now
 from usb_array_manager.services.production_planning import ALIGNMENT, gib
-from usb_array_manager.services.state_file import StateFile
+from usb_array_manager.services.state_file import StateFile, open_state_observation
+
+from usb_array_manager.services.mutation_receipts import controlled_mutation, mutation_step
 
 PHRASE = "CREATE PRODUCTION VHDXS"
 VERIFY_PHRASE = "VERIFY PRODUCTION VHDXS"
 RESUME_PHRASE = "RESUME PRODUCTION VHDXS"
+NEW_SET_PHRASE = "START NEW PRODUCTION SET"
 ROLE = "production-storage-spaces-candidate"
 SLOTS = {1, 2, 3, 4}
 _MANIFEST_LOCKS = {}
@@ -60,6 +65,7 @@ class ProductionReview:
     def describe(self):
         lines = [
             "VHDX FILE CREATION ONLY — this does not authorize Storage Spaces.",
+            "Confirmation authorizes creation of these four files, temporary attachment for identity/CanPool verification, and detach of the session-owned attachments. Persistent files are retained.",
             f"4 × {gib(self.logical_bytes)} dynamically expanding; raw/uninitialized.",
             f"Retained host reserve: {gib(self.reserve_bytes)} per host.",
         ]
@@ -79,6 +85,7 @@ class ProductionConfirmation:
     review: ProductionReview
     phrase: str
 
+    @safety_failure("production_authorization_blocked", precondition="typed_create_confirmation")
     def check(self):
         if self.phrase != PHRASE:
             raise ProductionError(
@@ -111,11 +118,66 @@ class ProductionResumeConfirmation:
     review: ProductionResumeReview
     phrase: str
 
+    @safety_failure("production_authorization_blocked", precondition="typed_resume_confirmation")
     def check(self):
         if self.phrase != RESUME_PHRASE:
             raise ProductionError(
                 f"Type exactly {RESUME_PHRASE}; existing files must be preserved."
             )
+
+
+def member_path(volume, slot, generation=None):
+    if generation is not None:
+        if not isinstance(generation, str) or uuid.UUID(generation).hex != generation:
+            raise ProductionError("Invalid production path generation")
+    suffix = "-" + generation if generation else ""
+    return volume + f"USBArrayManager\\slot{slot}{suffix}.vhdx"
+
+
+def historical_host_key(value):
+    """Normalize legacy serialization while retaining every strong identifier."""
+    from usb_array_manager.services.physical_identity import STRONG_FIELDS, normalize_field
+
+    result = json.loads(json.dumps(value))
+    physical = result["physical"]
+    serial = normalize_field("serial_number", result["serial"])
+    if not serial or (physical.get("serial_number") is not None and
+                      normalize_field("serial_number", physical["serial_number"]) != serial):
+        raise ProductionError("Historical serial evidence is missing or conflicting.")
+    result["serial"] = serial
+    physical.pop("serial_number", None)  # The same serial is mandatory at the host-key root.
+    physical.pop("location_paths", None)  # Port location is non-authoritative.
+    for field in STRONG_FIELDS:
+        physical[field] = normalize_field(field, physical.get(field))
+    return result
+
+
+@dataclass(frozen=True)
+class ProductionNewSetReview:
+    production: ProductionReview
+    path_generation: str
+    prior_generation: str
+    prior_digest: str
+
+    def describe(self):
+        return (
+            f"Start a new production generation {self.path_generation}.\n"
+            f"Keep the complete previous manifest {self.prior_generation} in history.\n"
+            "All four previously recorded files must still be absent.\n"
+            "Create the four new paths below after fresh host, cleanup and capacity checks.\n\n"
+            + self.production.describe()
+        )
+
+
+@dataclass(frozen=True)
+class ProductionNewSetConfirmation:
+    review: ProductionNewSetReview
+    phrase: str
+
+    @safety_failure("production_authorization_blocked", precondition="typed_new_set_confirmation")
+    def check(self):
+        if self.phrase != NEW_SET_PHRASE:
+            raise ProductionError(f"Type exactly {NEW_SET_PHRASE} to authorize a new set.")
 
 
 class ProductionManifest:
@@ -125,36 +187,8 @@ class ProductionManifest:
         self._lock = _MANIFEST_LOCKS.setdefault(key, threading.RLock())
 
     def _read_text(self):
-        if os.name != "nt":
-            return self.path.read_text(encoding="utf-8")
-        # Share deletion of PC metadata so atomic replacement can coexist with
-        # status readers. Production VHDX handles NEVER share deletion.
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.CreateFileW.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.HANDLE,
-        ]
-        kernel.CreateFileW.restype = wintypes.HANDLE
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel.CreateFileW(str(self.path), 0x80000000, 7, None, 3, 0x80, None)
-        if handle in (None, ctypes.c_void_p(-1).value):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-        except Exception:
-            kernel.CloseHandle(handle)
-            raise
-        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
-            return stream.read()
+        with open_state_observation(self.path) as stream:
+            return stream.read().decode("utf-8")
 
     def load(self):
         with self._lock:
@@ -198,6 +232,11 @@ class ProductionManifest:
                     or member.get("role") != ROLE
                 ):
                     raise ValueError("Manifest slot/role mismatch")
+            if "previous_manifest" in data and (
+                not isinstance(data["previous_manifest"], dict)
+                or digest(data["previous_manifest"]) != data.get("previous_manifest_digest")
+            ):
+                raise ValueError("Previous manifest history digest mismatch")
             return data
         except (OSError, TypeError, ValueError) as error:
             raise ProductionError(
@@ -276,6 +315,11 @@ def verify_collection(rows, members, *, previous=None):
             or token(row.get("device_path"))
             != token(r"\\.\PhysicalDrive" + str(row.get("disk_number")))
         ):
+            safety_event("unexpected_device_state", slot=member.get("slot"),
+                         precondition="production_virtual_disk_proof", result="blocked",
+                         details={"attached": row.get("attached"), "bus_type": row.get("bus_type"),
+                                  "health": row.get("health"), "can_pool": row.get("can_pool"),
+                                  "partition_style": row.get("partition_style")})
             raise ProductionError(
                 f"Slot {slot}: exact production image/raw disk/health/CanPool proof failed. "
                 f"Observed size={row.get('disk_size')}/{row.get('physical_size')}; "
@@ -329,7 +373,12 @@ class ProductionVhdxService:
         self.verified_generation = None
         self.invalidated_temporary_proof = None
 
-    def prerequisites(self, devices, *, require_temporary=True):
+    @safety_failure("production_authorization_blocked", precondition="production_prerequisites")
+    def prerequisites(self, devices, *, require_temporary=True, path_generation=None,
+                      require_creation_space=True):
+        from usb_array_manager.services.probe_cleanup import ProbeCleanupGate
+
+        ProbeCleanupGate(self.preparation.store).require_clear()
         if self.preparation.slots.reserved_slots() != SLOTS:
             raise ProductionError("Exactly four assigned logical slots are required.")
         hosts = [
@@ -352,6 +401,8 @@ class ProductionVhdxService:
             "Free-space requirement",
             "Persistent volume identity",
         }
+        if not require_creation_space:
+            required.remove("Free-space requirement")
         if require_temporary:
             required |= {"Four-member VHDX validation", "Storage Spaces eligibility"}
         checks = {c.name: c for c in assessment.checks}
@@ -389,10 +440,10 @@ class ProductionVhdxService:
             )
             for h in hosts
         ]
-        paths = tuple(
-            h.host_volumes[0].identity + f"USBArrayManager\\slot{h.slot}.vhdx"
-            for h in hosts
-        )
+        if path_generation is None:
+            saved = self.manifest.load()
+            path_generation = saved.get("path_generation") if saved else None
+        paths = tuple(member_path(h.host_volumes[0].identity, h.slot, path_generation) for h in hosts)
         if len(set(map(token, paths))) != 4:
             raise ProductionError("Production paths are not unique.")
         return ProductionReview(
@@ -409,6 +460,8 @@ class ProductionVhdxService:
     def gate(self, devices):
         try:
             if self.preparation.elevated() is not True:
+                safety_event("production_authorization_blocked", precondition="administrator_token",
+                             result="blocked")
                 raise ProductionError(
                     "Run as administrator to create/verify production VHDX files."
                 )
@@ -470,6 +523,49 @@ class ProductionVhdxService:
                 log("Authoritative production path: " + path)
             return review
 
+    def _require_new_set(self, previous, review, runner):
+        from usb_array_manager.services.application_logging import operation_metadata
+        from usb_array_manager.services.mutation_receipts import MutationJournal
+
+        pending = MutationJournal(self.preparation.store.path.parent / "mutation_operations.json").summary()["pending"]
+        current = operation_metadata()["operation_id"]
+        if any(r["operation_id"] != current for r in pending):
+            raise ProductionError("Unproven earlier mutations require review before a new set.")
+        old_paths = []
+        for host in review.hosts:
+            old = previous["members"][str(host["slot"])]
+            expected = member_path(host["volume"], host["slot"], previous.get("path_generation"))
+            if historical_host_key(old["host_key"]) != historical_host_key(host["key"]) or old["host_volume"] != host["volume"] or old["path"] != expected:
+                raise ProductionError("Previous host mapping is unproven; review the original set first.")
+            old_paths.append(expected)
+        runner.check_paths(tuple(old_paths))
+        if any(runner.file_exists(path) for path in old_paths):
+            raise ProductionError("A previous production file exists; use owned-file inspection or recovery.")
+        if set(old_paths) & set(review.paths):
+            raise ProductionError("A new set requires distinct generation paths.")
+
+    @logged_operation
+    def review_new_set(self, log=lambda _: None):
+        with self.preparation.store.exclusive():
+            if self.preparation.elevated() is not True:
+                raise ProductionError("Administrator rights are required for a new production set.")
+            previous = self.manifest.load()
+            if not previous:
+                raise ProductionError("Use normal creation when there is no previous manifest.")
+            generation = uuid.uuid4().hex
+            review, hosts = self.prerequisites(self.detector(), path_generation=generation)
+            runner = self.runner_factory()
+            try:
+                runner.validate_hosts(hosts, self.preparation.protected)
+                self._require_new_set(previous, review, runner)
+                runner.check_paths(review.paths)
+                if any(runner.file_exists(path) for path in review.paths):
+                    raise ProductionError("A new generation target already exists; review again.")
+            finally:
+                runner.close()
+            log("New production paths reviewed; old manifest retained pending typed confirmation.")
+            return ProductionNewSetReview(review, generation, previous["generation"], digest(previous))
+
     def _save(self, data, message, log):
         data["updated_at"] = now()
         data["events"].append({"at": now(), "message": message})
@@ -495,6 +591,7 @@ class ProductionVhdxService:
             )
 
     @logged_operation
+    @controlled_mutation
     def create(self, confirmation, log=lambda _: None):
         log = logged_callback('Production VHDX', log)
         confirmation.check()
@@ -503,16 +600,23 @@ class ProductionVhdxService:
                 raise ProductionError(
                     "Administrator rights are required for production creation."
                 )
-            if self.manifest.load() is not None:
+            previous = self.manifest.load()
+            new_set = isinstance(confirmation, ProductionNewSetConfirmation)
+            if new_set and (not previous or previous["generation"] != confirmation.review.prior_generation
+                            or digest(previous) != confirmation.review.prior_digest):
+                raise ProductionError("Previous manifest changed; review and confirm the new set again.")
+            if previous is not None and not new_set:
                 raise ProductionError(
                     "Existing production manifest requires review; no automatic retry/recreation."
                 )
-            review, hosts = self.prerequisites(self.detector())
-            self._same_review(confirmation.review, review)
+            review, hosts = self.prerequisites(self.detector(), path_generation=confirmation.review.path_generation if new_set else None)
+            self._same_review(confirmation.review.production if new_set else confirmation.review, review)
             runner = self.runner_factory()
             data = None
             try:
                 runner.validate_hosts(hosts, self.preparation.protected)
+                if new_set:
+                    self._require_new_set(previous, review, runner)
                 # All four collisions checked before any directory or image is created.
                 for path in review.paths:
                     if runner.file_exists(path):
@@ -520,12 +624,12 @@ class ProductionVhdxService:
                             "EXISTING PRODUCTION FILE REQUIRES REVIEW: " + path
                         )
                 runner.check_paths(review.paths)
-                data = self.manifest.draft(dict(
+                payload = dict(
                     schema_version=1,
                     verification_version=1,
-                    producer_version="0.8.1",
+                    producer_version=__version__,
                     role=ROLE,
-                    generation=uuid.uuid4().hex,
+                    generation=confirmation.review.path_generation if new_set else uuid.uuid4().hex,
                     session=self.session_generation,
                     state="CREATING",
                     events=[],
@@ -550,18 +654,29 @@ class ProductionVhdxService:
                         )
                         for h, path in zip(review.hosts, review.paths)
                     },
-                ))
+                )
+                if new_set:
+                    payload.update(path_generation=confirmation.review.path_generation,
+                                   previous_manifest=dict(previous), previous_manifest_digest=digest(previous))
+                    previous.clear()
+                    previous.update(payload)
+                    data = previous
+                else:
+                    data = self.manifest.draft(payload)
                 self._save(
                     data,
                     "Typed file-creation confirmation accepted; no pool authorization. Creating persistent production files.",
                     log,
                 )
+                mutation_step("prepare production directories", asdict(review))
                 runner.prepare_paths(review.paths)
                 for slot in map(str, sorted(SLOTS)):
                     # Re-read all hosts/space and common sizing before every persistent file.
                     fresh, hosts = self.prerequisites(self.detector())
                     self._same_review(review, fresh)
                     runner.validate_hosts(hosts, self.preparation.protected)
+                    if new_set:
+                        self._require_new_set(data["previous_manifest"], fresh, runner)
                     member = data["members"][slot]
                     member["state"] = "CREATING"
                     self._save(
@@ -569,6 +684,7 @@ class ProductionVhdxService:
                         f"Slot {slot}: CREATING {member['path']}; logical bytes={review.logical_bytes}; dynamic, raw.",
                         log,
                     )
+                    mutation_step("create production VHDX", dict(member=member.copy(), review=asdict(fresh)))
                     ownership = runner.create(
                         member["path"],
                         review.logical_bytes,
@@ -700,6 +816,9 @@ class ProductionVhdxService:
                     detached=False,
                     reason=str(error),
                 )
+                safety_event("unexpected_device_state", slot=member.get("slot"),
+                             precondition="production_file_observation", result="needs_review",
+                             details={"reason": observations[slot]["reason"], "path": member.get("path")})
         return observations
 
     def _require_owned_set(self, data, review, runner):
@@ -749,6 +868,7 @@ class ProductionVhdxService:
                 runner.close()
 
     @logged_operation
+    @controlled_mutation
     def resume(self, confirmation, log=lambda _: None):
         log = logged_callback('Production VHDX', log)
         if not isinstance(confirmation, ProductionResumeConfirmation):
@@ -810,6 +930,7 @@ class ProductionVhdxService:
                         f"Slot {slot}: RESUME CREATING only absent target {member['path']}; dynamic/raw; size={fresh.logical_bytes}.",
                         log,
                     )
+                    mutation_step("resume production VHDX", dict(member=member.copy(), review=asdict(fresh)))
                     member.update(
                         ownership=runner.create(
                             member["path"],
@@ -846,9 +967,12 @@ class ProductionVhdxService:
                 runner.close()
 
     @logged_operation
-    def verify_existing(self, phrase, expected_generation, log=lambda _: None):
+    @controlled_mutation
+    def verify_existing(self, phrase, expected_generation, log=lambda _: None, *, expected_manifest_digest=None):
         log = logged_callback('Production VHDX', log)
         if phrase != VERIFY_PHRASE:
+            safety_event("production_authorization_blocked", precondition="typed_verification_confirmation",
+                         result="blocked")
             raise ProductionError(
                 "Explicit typed verification confirmation is required."
             )
@@ -858,7 +982,8 @@ class ProductionVhdxService:
                     "Administrator rights are required for explicit production verification."
                 )
             data = self.manifest.load()
-            if not data or data["generation"] != expected_generation:
+            if (not data or data["generation"] != expected_generation
+                    or not expected_manifest_digest or digest(data) != expected_manifest_digest):
                 raise ProductionError(
                     "Current owned manifest generation is required for explicit verification."
                 )
@@ -908,6 +1033,7 @@ class ProductionVhdxService:
                     data, f"Slot {slot}: ATTACHING exact owned production file.", log
                 )
                 attempted.append(member)
+                mutation_step("attach owned production VHDX", dict(member=member.copy(), review=asdict(review)))
                 runner.attach(member)
                 member["state"] = "VERIFYING"
                 self._save(
@@ -1023,6 +1149,7 @@ class ProductionVhdxService:
                 m.get("detach") == "DETACHED CLEANLY" for m in data["members"].values()
             ),
             generation=data["generation"],
+            manifest_digest=digest(data),
             manifest=data,
             file_observations=observations,
             inspection_complete=observations is not None,

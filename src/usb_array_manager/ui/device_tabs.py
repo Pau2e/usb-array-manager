@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from usb_array_manager import __version__
 from usb_array_manager.services.application_logging import log_event, log_path, logging_status
 from usb_array_manager.models.raid_backend import SUPPORTED, BackendAssessment
 from usb_array_manager.models.storage_device import StorageDevice
@@ -223,6 +222,7 @@ class LogsTab(QWidget):
 
 class BackendDeploymentTab(QWidget):
     backend_changed = Signal(str)
+    open_deployment_requested = Signal()
     probe_requested = Signal(int)
     probe_all_requested = Signal()
     together_requested = Signal()
@@ -238,13 +238,15 @@ class BackendDeploymentTab(QWidget):
         self._cleanup_blocker = ""
         self._cleanup_recheck_running = False
         self._probe_running = False
+        self._deployment_status = None
+        self._recorded_deployment = None
         self._successful_probe_identities: dict[int, str] = {}
         self._device_identities: dict[int, str] = {}
-        title = QLabel("RAID backend capability and deployment dry run")
+        title = QLabel("RAID backend capability and controlled deployment")
         title.setStyleSheet("font-size: 18px; font-weight: 600;")
         safety = QLabel(
-            f"Production deployment remains PREVIEW ONLY. Version {__version__} adds separately confirmed "
-            "host preparation and persistent production VHDX file creation/verification. The 8 GiB capability tests remain temporary."
+            "Host preparation, production VHDX operations and Storage Spaces deployment require separate "
+            "human confirmation. The 8 GiB capability tests use temporary disks."
         )
         safety.setStyleSheet("color: #b00020; font-weight: 700;")
         safety.setWordWrap(True)
@@ -259,7 +261,8 @@ class BackendDeploymentTab(QWidget):
         status_row = QHBoxLayout()
         status_row.addWidget(QLabel("Backend:"))
         status_row.addWidget(self.backend_selector)
-        status_row.addWidget(QLabel("Backend capability:"))
+        self.status_caption = QLabel("Backend capability:")
+        status_row.addWidget(self.status_caption)
         status_row.addWidget(self.status)
         status_row.addStretch(1)
 
@@ -504,13 +507,84 @@ class BackendDeploymentTab(QWidget):
         self.workflow_tabs.addTab(self.host_preparation, "Host Preparation")
         self.production_vhdx = ProductionVhdxPage()
         self.workflow_tabs.addTab(self.production_vhdx, "Production VHDX files")
+        from usb_array_manager.ui.storage_deployment import DeploymentPage
+
+        self.storage_deployment = DeploymentPage()
+        self.workflow_tabs.addTab(self.storage_deployment, "Storage Spaces deployment")
+        from usb_array_manager.ui.array_recovery import RecoveryPage
+        self.array_recovery = RecoveryPage()
+        self.workflow_tabs.addTab(self.array_recovery, 'Restart / reconnect recovery')
+        self.workflow_tabs.currentChanged.connect(lambda _: self._render_prerequisite_summary())
 
         layout = QVBoxLayout(self)
         layout.addWidget(title)
         layout.addWidget(safety)
         layout.addLayout(status_row)
         layout.addWidget(self.explanation)
+        self.deployment_banner = QLabel()
+        self.deployment_banner.setWordWrap(True)
+        self.deployment_banner.hide()
+        self.open_deployment_button = QPushButton("Open Storage Spaces deployment")
+        self.open_deployment_button.clicked.connect(self.open_deployment_requested.emit)
+        self.open_deployment_button.hide()
+        deployment_row = QHBoxLayout()
+        deployment_row.addWidget(self.deployment_banner, 1)
+        deployment_row.addWidget(self.open_deployment_button)
+        layout.addLayout(deployment_row)
         layout.addWidget(self.workflow_tabs, 1)
+
+    def set_deployment_status(self, status, stage):
+        self._deployment_status = (status, stage)
+        self.deployment_banner.setText(
+            f"{status} — last verified stage {stage}. Existing members are protected."
+        )
+        self.deployment_banner.show()
+        self.open_deployment_button.show()
+        self._render_prerequisite_summary()
+
+    def set_recorded_deployment(self, recorded, status, stage, *, blockers=()):
+        self._recorded_deployment = (recorded, status, stage, tuple(blockers))
+        self._render_recorded_deployment()
+
+    def _render_recorded_deployment(self):
+        if self._recorded_deployment is None or (
+            self._current_assessment is not None
+            and self._current_assessment.backend_name != "VHDX-backed Storage Spaces"
+        ):
+            return False
+        recorded, status, stage, blockers = self._recorded_deployment
+        if self._cleanup_blocker:
+            blockers = (*blockers, self._cleanup_blocker)
+        self.production_readiness.set_recorded_deployment(recorded, status, stage, blockers=blockers)
+        self.requirements.setHtml(self.production_readiness.details.toHtml())
+        self.preview.setPlainText(self.production_readiness.commands.toPlainText())
+        self.vhdx_panel.setTitle("Temporary VHDX capability probe — locked for existing deployment")
+        self.vhdx_probe_explanation.setText(
+            "Temporary probe results belong to this session. They do not describe the existing production pool. "
+            "Use Storage Spaces deployment for live inspection."
+        )
+        plan = (recorded or {}).get("authorized") or {}
+        members = plan.get("members") or {}
+        if not isinstance(members, dict):
+            members = {}
+        rows = [(slot, member) for slot, member in sorted(members.items()) if isinstance(member, dict)]
+        self.drive_table.setRowCount(len(rows))
+        for row, (slot, member) in enumerate(rows):
+            host = member.get("host_key") or {}
+            virtual = member.get("virtual_identity") or {}
+            host = host if isinstance(host, dict) else {}
+            virtual = virtual if isinstance(virtual, dict) else {}
+            logical = member.get("logical_bytes")
+            values = (f"Slot {slot}", "Storage Spaces managed", "Recorded VHDX member",
+                      str(host.get("serial", "Unavailable")), str(virtual.get("physical_unique_id", "Unavailable")),
+                      _capacity_text(logical) if type(logical) is int else "Unknown",
+                      "File Backed Virtual / VHDX", "N/A", "Live inspection required",
+                      "Recorded production file", "Live inspection required")
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(f"Recorded evidence only.\nHost: {member.get('host_volume')}\nVHDX: {member.get('path')}")
+                self.drive_table.setItem(row, column, item)
+        return True
 
     def set_assessments(
         self,
@@ -531,6 +605,8 @@ class BackendDeploymentTab(QWidget):
 
     def _render_production_plan(self) -> None:
         self._render_prerequisite_summary()
+        if self._render_recorded_deployment():
+            return
         plan = self._production_plan
         if plan is None:
             return
@@ -548,6 +624,19 @@ class BackendDeploymentTab(QWidget):
     def _render_prerequisite_summary(self) -> None:
         """Capability alone cannot establish current host preparation readiness."""
         assessment = self._current_assessment
+        self.status_caption.setText("Backend capability:")
+        if self._deployment_status and (assessment is None or assessment.backend_name == "VHDX-backed Storage Spaces"):
+            status, stage = self._deployment_status
+            self.status_caption.setText("Recorded deployment:")
+            self.status.setText(status)
+            self.status.setStyleSheet("color: #9a6700; font-size: 16px; font-weight: 700;")
+            self.explanation.setText(
+                f"{status} — last verified stage: {stage}. Legacy probes, host preparation and production changes are locked to protect existing members.\n"
+                "Open Storage Spaces deployment for live inspection and any separately confirmed continuation."
+            )
+            self.explanation.setStyleSheet("")
+            self.explanation.setToolTip("Recorded evidence only. Current ownership and readiness require deployment inspection/review.")
+            return
         blocked = False
         detail = ""
         if self._cleanup_blocker:
@@ -571,7 +660,12 @@ class BackendDeploymentTab(QWidget):
                 if blocked else "Production prerequisites: READY"
             )
             detail = "\n".join(reasons)
-        self.explanation.setText(summary + "\nProduction deployment: PREVIEW ONLY")
+        deployment = (
+            "Storage Spaces deployment: HUMAN CONFIRMATION REQUIRED"
+            if self.workflow_tabs.currentWidget() is self.storage_deployment
+            else "Production deployment: PREVIEW ONLY"
+        )
+        self.explanation.setText(summary + "\n" + deployment)
         self.explanation.setStyleSheet("color: #b00020;" if blocked else "")
         self.explanation.setToolTip(detail)
 
@@ -626,13 +720,15 @@ class BackendDeploymentTab(QWidget):
             self.vhdx_slot.setCurrentIndex(index)
         self._update_probe_controls()
 
-    def set_probe_running(self, running: bool) -> None:
+    def set_probe_running(self, running: bool, *, backend_busy: bool | None = None) -> None:
         self._probe_running = running
         self.cleanup_recheck_button.setEnabled(not running and not self._cleanup_recheck_running)
         self.probe_button.setEnabled(not running)
         self.probe_all_button.setEnabled(not running and self.vhdx_slot.count() == 4)
         self.vhdx_slot.setEnabled(not running)
-        self.backend_selector.setEnabled(not running)
+        # A recorded deployment blocks legacy probes, but backend selection is
+        # read-only navigation. Only an active operation needs to lock both.
+        self.backend_selector.setEnabled(not (running if backend_busy is None else backend_busy))
         self.performance_runs.setEnabled(not running)
         self._update_probe_controls()
 
@@ -889,6 +985,7 @@ class BackendDeploymentTab(QWidget):
             )
         self.requirements.setHtml("".join(sections))
         self.preview.setPlainText(assessment.dry_run_text)
+        self._render_recorded_deployment()
 
 
 def _capacity_text(value: int | None) -> str:

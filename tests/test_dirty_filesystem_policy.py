@@ -226,7 +226,7 @@ class DirtyFilesystemPolicyTests(unittest.TestCase):
 
     def test_explicit_ack_is_recorded_and_only_fake_formatter_runs(self):
         self.service.detector = Mock(
-            side_effect=[[self.target], [member(filesystem="NTFS")]]
+            side_effect=[[self.target], [self.target], [member(filesystem="NTFS")]]
         )
         messages = []
         with patch("subprocess.run") as process:

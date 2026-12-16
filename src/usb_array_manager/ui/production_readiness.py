@@ -5,6 +5,10 @@ from PySide6.QtWidgets import QLabel, QPlainTextEdit, QTabWidget, QTextBrowser, 
 from usb_array_manager.services.production_planning import ProductionPlan, VHDX_OVERHEAD, gib
 
 
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
 class ProductionReadinessTab(QWidget):
     """Presentation only; the backend owns validation evidence and sizing."""
 
@@ -25,6 +29,7 @@ class ProductionReadinessTab(QWidget):
         layout.addWidget(self.tabs, 1)
 
     def set_plan(self, plan: ProductionPlan) -> None:
+        self.tabs.setTabText(1, "Commands / startup preview")
         prerequisite_state = "BLOCKED" if any(c.status == "BLOCKED" for c in plan.checks) else "READY"
         self.status.setText(f"Production prerequisites: {prerequisite_state} — Production deployment: PREVIEW ONLY")
         color = "#b00020" if plan.status == "BLOCKED" else "#9a6700" if plan.status == "WARNING" else "#137333"
@@ -70,3 +75,57 @@ class ProductionReadinessTab(QWidget):
                         "Final filesystem: NTFS. Mount point: not configured.</p>")
         self.details.setHtml("".join(sections))
         self.commands.setPlainText(plan.preview)
+
+    def set_recorded_deployment(self, recorded, status, stage, *, blockers=()):
+        """Display historical evidence without inferring current storage readiness."""
+        self.status.setText(f"{status} — recorded stage {stage}; live review required")
+        self.status.setStyleSheet("color: #9a6700; font-weight: 700;")
+        self.tabs.setTabText(1, "Deployment steps / startup status")
+        data = _mapping(recorded)
+        plan = _mapping(data.get("authorized"))
+        ids = _mapping(data.get("identities"))
+        members = _mapping(plan.get("members"))
+        geometry = _mapping(plan.get("geometry"))
+        observed = _mapping(data.get("observed"))
+        mirror = _mapping(observed.get("mirror"))
+        size = plan.get("size")
+        summary = [
+            f"{status} — last verified stage {stage}",
+            "Recorded evidence only. Current ownership, health and readiness require deployment inspection/review.",
+            f"Pending stage: {data.get('pending_stage') or 'None recorded'}",
+            f"Recorded pool ID: {ids.get('pool_id') or 'Unavailable'}",
+            f"Recorded mirror ID: {ids.get('mirror_id') or 'Not recorded'}",
+            (f"Requested layout: {geometry.get('resiliency', 'Unknown')}; "
+             f"{geometry.get('copies', 'Unknown')} data copies; {geometry.get('columns', 'Unknown')} columns; "
+             f"{geometry.get('provisioning', 'Unknown')}; {gib(size) if type(size) is int else 'Unknown'}"),
+            (f"Recorded actual mirror geometry: {mirror.get('resiliency')}; "
+             f"{mirror.get('copies')} data copies; {mirror.get('columns')} columns; {mirror.get('provisioning')}"
+             if mirror else "Actual mirror geometry: NOT YET VERIFIED in the recorded evidence."),
+            "Legacy temporary probes and host/production changes are locked to protect existing deployment members.",
+        ]
+        if not recorded:
+            summary.append("Deployment evidence unavailable. Human review required; no member ownership is inferred.")
+        summary.extend("Review required: " + str(value) for value in blockers if value)
+        if data.get("exception"):
+            summary.append("Recorded interruption: " + str(data["exception"]))
+        sections = ["<h3>Recorded deployment</h3><p>" + "<br>".join(escape(line) for line in summary) + "</p>",
+                    "<h3>Recorded production members — not a fresh identity proof</h3>"]
+        for slot, member in sorted(members.items()):
+            member = _mapping(member)
+            host = _mapping(member.get("host_key"))
+            virtual = _mapping(member.get("virtual_identity"))
+            lines = [f"Slot {slot}: host serial {host.get('serial', 'Unavailable')}",
+                     f"Host Volume GUID: {member.get('host_volume')}",
+                     f"VHDX: {member.get('path')}",
+                     f"VHDX ID: {member.get('expected_image_id')}",
+                     f"Storage UniqueId: {virtual.get('physical_unique_id')}",
+                     "Current CanPool and attachment state are not inferred from these records."]
+            sections.append("<p>" + "<br>".join(escape(line) for line in lines) + "</p>")
+        self.details.setHtml("".join(sections))
+        self.commands.setPlainText("\n".join(summary + [
+            "", "Next action: Open Storage Spaces deployment, then Inspect deployment state (read-only).",
+            "Review continuation from verified existing pool is available only when its evidence is eligible.",
+            "At POOL_CREATED the remaining stages are mirror creation, GPT initialization, partition creation, NTFS format and I/O verification.",
+            "Real storage changes require a fresh exact plan and typed human confirmation.",
+            "Automatic startup attachment and reboot recovery are not implemented; manual same-boot reattachment requires separate confirmation.",
+        ]))

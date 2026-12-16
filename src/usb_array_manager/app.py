@@ -5,7 +5,7 @@ import sys
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from usb_array_manager import __version__
-from usb_array_manager.services.application_logging import start_logging, log_event, log_exception, record_saved_state
+from usb_array_manager.services.application_logging import start_logging, log_event, log_exception, record_saved_state, safety_event
 from usb_array_manager.services.slot_store import default_slot_config_path
 from usb_array_manager.services.state_file import ProcessFileLock, StateError
 from usb_array_manager.ui.main_window import MainWindow
@@ -26,6 +26,7 @@ def _run_application(session) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("USB Array Manager")
     app.setApplicationVersion(__version__)
+    app.aboutToQuit.connect(lambda: safety_event("application_shutdown", result="event_loop_quitting"))
     if session.error:
         QMessageBox.warning(None, "Permanent log unavailable", session.error)
 
@@ -49,7 +50,9 @@ def _run_application(session) -> int:
         window = MainWindow()
         window.show()
         log_event("Application", "Main window opened")
-        return app.exec()
+        exit_code = app.exec()
+        safety_event("application_shutdown", result="event_loop_exited", details={"exit_code": exit_code})
+        return exit_code
     finally:
         writer.__exit__(None, None, None)
 

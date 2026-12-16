@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager import __version__
-from usb_array_manager.services.application_logging import log_event, log_exception
+from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception, safety_event
 from usb_array_manager.services.production_vhdx import ProductionManifest, ProductionVhdxService
 from usb_array_manager.ui.production_vhdx import ProductionWorker, ProductionConfirmationDialog
 from usb_array_manager.models.benchmark_result import BenchmarkResult
@@ -101,6 +101,12 @@ from usb_array_manager.ui.host_preparation import (
 from usb_array_manager.ui.raid10_planner_dialog import Raid10PlannerDialog
 from usb_array_manager.ui.vhdx_together_worker import VhdxTogetherThread
 from usb_array_manager.ui.inventory_refresh import InventorySnapshot, inventory_key, safety_key, observe_production_files, describe_safety_change
+from usb_array_manager.ui.operation_feedback import OperationFeedback
+from usb_array_manager.services.storage_deployment import StorageDeploymentService
+from usb_array_manager.ui.storage_deployment import DeploymentDialog, AttachmentDialog, AttachmentResumeDialog, LogRecoveryDialog
+from usb_array_manager.services.deployment_attachments import AttachmentReview
+from usb_array_manager.services.deployment_attachment_resume import AttachmentResumeReview
+from usb_array_manager.services.deployment_log_recovery import LogRecoveryReview
 
 
 class DeviceScanThread(QThread):
@@ -108,6 +114,10 @@ class DeviceScanThread(QThread):
     scan_failed = Signal(str)
 
     def run(self) -> None:
+        with bind_operation("inventory.refresh"):
+            self._scan()
+
+    def _scan(self) -> None:
         log_event("Inventory worker", "Started read-only device scan.")
         try:
             devices = detect_usb_storage_devices()
@@ -162,6 +172,10 @@ class BenchmarkThread(QThread):
         self._cancel_event.set()
 
     def run(self) -> None:
+        with bind_operation("benchmark", slot=self._slot):
+            self._benchmark()
+
+    def _benchmark(self) -> None:
         log_event("Benchmark worker", f"Started: slot={self._slot}; target={self._device!r}; settings={self._settings!r}; random_4k={self._include_random_4k}")
         try:
             target = HostWriteTarget(self._device)
@@ -204,6 +218,7 @@ class VhdxProbeThread(QThread):
         super().__init__(parent)
         self._device = device
         self._performance = performance
+        self.operation_id = None
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -211,6 +226,11 @@ class VhdxProbeThread(QThread):
         self._cancel_event.set()
 
     def run(self) -> None:
+        with bind_operation("vhdx.performance" if self._performance else "vhdx.probe",
+                            slot=self._device.slot, operation_id=self.operation_id):
+            self._run_probe()
+
+    def _run_probe(self) -> None:
         log_event("VHDX probe worker", f"Started: performance={self._performance}; target={self._device!r}")
         try:
             result = probe_vhdx_backend(
@@ -259,6 +279,10 @@ class _VhdxBatchState:
 
 
 class MainWindow(QMainWindow):
+    DEPLOYMENT_LOCK_REASON = (
+        "Locked to protect existing deployment members. Use Storage Spaces deployment "
+        "for inspection and any separately confirmed continuation."
+    )
     DEVICE_CHANGE_DEBOUNCE_MS = 500
     RECONCILIATION_INTERVAL_MS = 30_000
 
@@ -275,6 +299,9 @@ class MainWindow(QMainWindow):
         self._together_thread: VhdxTogetherThread | None = None
         self._host_thread: HostPreparationThread | None = None
         self._production_thread = None
+        self._array_recovery_action = None
+        self._array_refresh_pending = False
+        self._array_refresh_outcome = None
         self._cleanup_thread = None
         self._cleanup_recheck_outcome = None
         self._cleanup_ui_reason = ""
@@ -293,8 +320,10 @@ class MainWindow(QMainWindow):
         self._benchmark_batch: _BenchmarkBatchState | None = None
         self._vhdx_batch: _VhdxBatchState | None = None
         self._closing = False
+        self._operation_feedback = OperationFeedback(self)
         self._rescan_requested = False
         self._native_filter_installed = False
+        self._inventory_received = False
         self._connected_devices: list[StorageDevice] = []
         self._slot_store = SlotStore()
         self._preparation_service = HostPreparationService(
@@ -317,14 +346,21 @@ class MainWindow(QMainWindow):
             ProductionManifest(self._slot_store.path.parent / "production_vhdx.json"),
             detector=lambda: self._preparation_service.detector(),
         )
+        self._deployment_service = StorageDeploymentService(
+            self._production_service, plan_store=self._raid10_plan_store,
+        )
+        self._pending_deployment_review = None
         self._raid_backends = {
             windows_backend.name: windows_backend,
             self._vhdx_backend.name: self._vhdx_backend,
         }
         self._raid_backend = windows_backend
-        self._selected_backend_name = windows_backend.name
+        self._selected_backend_name = (
+            self._vhdx_backend.name if self._deployment_service.store.path.exists()
+            else windows_backend.name
+        )
 
-        self.setWindowTitle(f"USB Array Manager {__version__} — VHDX backend evaluation")
+        self.setWindowTitle(f"USB Array Manager {__version__} — controlled deployment")
         self.setMinimumSize(1_050, 650)
         self.resize(1_350, 780)
 
@@ -355,9 +391,33 @@ class MainWindow(QMainWindow):
         self._backend_tab.host_preparation.connection_requested.connect(self._review_host_connection)
         self._backend_tab.host_preparation.validation_requested.connect(self._start_host_validation)
         self._backend_tab.production_vhdx.review_requested.connect(self._review_production_creation)
+        self._backend_tab.production_vhdx.new_set_requested.connect(self._review_new_production_set)
         self._backend_tab.production_vhdx.resume_requested.connect(self._review_production_resume)
         self._backend_tab.production_vhdx.inspect_requested.connect(self._inspect_production_files)
         self._backend_tab.production_vhdx.verify_requested.connect(self._review_production_verification)
+        self._backend_tab.storage_deployment.review_requested.connect(self._review_storage_deployment)
+        self._backend_tab.storage_deployment.inspect_requested.connect(self._inspect_storage_deployment)
+        self._backend_tab.storage_deployment.continue_requested.connect(self._review_deployment_continuation)
+        self._backend_tab.storage_deployment.revision_requested.connect(self._review_deployment_revision)
+        self._backend_tab.storage_deployment.finalization_requested.connect(self._review_storage_finalization)
+        from usb_array_manager.services.array_recovery import ArrayRecoveryService
+        self._array_recovery_service = ArrayRecoveryService(self._deployment_service)
+        from usb_array_manager.services.storage_mode_change import StorageModeChangeService
+        self._mode_change_service = StorageModeChangeService(self._deployment_service, recovery=self._array_recovery_service)
+        self._pending_mode_change_review = None
+        self._backend_tab.storage_deployment.mode_change_requested.connect(self._review_mode_change)
+        self._backend_tab.storage_deployment.mode_reconcile_requested.connect(self._review_mode_reconcile)
+        self._backend_tab.array_recovery.inspect_requested.connect(lambda: self._start_array_recovery('inspect'))
+        self._backend_tab.array_recovery.review_requested.connect(lambda: self._start_array_recovery('review'))
+        self._backend_tab.array_recovery.disconnect_requested.connect(lambda: self._start_array_recovery('disconnect'))
+        self._backend_tab.array_recovery.continue_requested.connect(lambda: self._start_array_recovery('continue_review'))
+        self._backend_tab.array_recovery.access_requested.connect(lambda: self._start_array_recovery('access_review'))
+        self._backend_tab.array_recovery.reconciliation_requested.connect(lambda: self._start_array_recovery('reconcile_review'))
+        self._backend_tab.array_recovery.log_review_requested.connect(lambda: self._start_array_recovery('log_review'))
+        self._backend_tab.storage_deployment.reattach_requested.connect(self._review_deployment_reattachment)
+        self._backend_tab.storage_deployment.attachment_resume_requested.connect(self._review_deployment_attachment_resume)
+        self._backend_tab.storage_deployment.log_recovery_requested.connect(self._review_deployment_log_recovery)
+        self._backend_tab.open_deployment_requested.connect(self._open_storage_deployment)
         self._backend_tab.performance_requested.connect(
             lambda slot: self._start_vhdx_probe(slot, performance=True)
         )
@@ -459,12 +519,19 @@ class MainWindow(QMainWindow):
         self._scan_thread = DeviceScanThread(self)
         epoch = self._inventory_epoch
         service = self._production_service
-        self._scan_thread.production_observer = lambda: observe_production_files(service.manifest, service.runner_factory)
+        previous = self._last_production_observation
+        self._scan_thread.production_observer = lambda: (
+            None if self._deployment_service.store.path.exists()
+            else observe_production_files(service.manifest, service.runner_factory, previous=previous)
+        )
         self._scan_thread.scan_succeeded.connect(lambda result: self._inventory_scan_completed(result, epoch, background))
         self._scan_thread.scan_failed.connect(lambda message: self._inventory_scan_failed(message, epoch, background))
         self._scan_thread.finished.connect(self._scan_finished)
         if not background:
             self._backend_tab.host_preparation.set_scanning(True)
+            self._backend_tab.storage_deployment.set_busy(True)
+            self._backend_tab.array_recovery.set_busy(True)
+            self._backend_tab.array_recovery.set_activity('Checking Windows device inventory. Recovery actions will be available when this finishes.')
             self._backend_tab.production_vhdx.set_busy(self._storage_job_active(), scanning=True)
         self._scan_thread.start()
 
@@ -578,6 +645,7 @@ class MainWindow(QMainWindow):
             self._host_validation_at = None
             self._log('Inventory safety change', '; '.join(changes))
         self._connected_devices = devices
+        self._inventory_received = True
         self._production_scan_pending = self._production_service.manifest.path.exists() and (not background or bool(changes))
         try:
             displayed_devices = self._slot_store.reconcile(devices)
@@ -602,7 +670,6 @@ class MainWindow(QMainWindow):
         self._model.set_devices(displayed_devices)
         self._benchmark_model.set_devices(displayed_devices)
         self._backend_tab.set_devices(displayed_devices)
-        self._refresh_host_preparation()
         self._install_benchmark_buttons()
         updated_at = QDateTime.currentDateTime().toString("HH:mm:ss")
         disconnected_count = sum(
@@ -876,7 +943,7 @@ class MainWindow(QMainWindow):
     def _install_benchmark_buttons(self) -> None:
         self._benchmark_buttons.clear()
         action_column = self._benchmark_model.benchmark_action_column()
-        benchmark_running = self._storage_job_active()
+        benchmark_running = self._storage_job_active() or self._deployment_service.store.path.exists()
         for row in range(self._benchmark_model.rowCount()):
             device = self._benchmark_model.device_at(row)
             if (
@@ -926,10 +993,16 @@ class MainWindow(QMainWindow):
     def _set_storage_controls_busy(self, busy: bool) -> None:
         if busy:
             self._inventory_epoch += 1
-        self._benchmarks_tab.set_operation_running(busy)
-        self._backend_tab.set_probe_running(busy)
+        legacy_busy = busy or self._deployment_service.store.path.exists()
+        self._benchmarks_tab.set_operation_running(legacy_busy)
+        self._backend_tab.set_probe_running(legacy_busy, backend_busy=busy)
+        if self._deployment_service.store.path.exists():
+            self._backend_tab.host_preparation.set_deployment_lock(self.DEPLOYMENT_LOCK_REASON)
+            self._backend_tab.production_vhdx.set_deployment_lock(self.DEPLOYMENT_LOCK_REASON)
         self._backend_tab.host_preparation.set_busy(busy)
         self._backend_tab.production_vhdx.set_busy(busy, scanning=self._inventory_blocks_actions())
+        self._backend_tab.storage_deployment.set_busy(busy or self._inventory_blocks_actions())
+        self._backend_tab.array_recovery.set_busy(busy or self._inventory_blocks_actions())
         self._refresh_button.setEnabled(not busy and self._scan_thread is None)
         self._assign_slot_button.setEnabled(False)
         if self._raid10_workspace is not None:
@@ -1050,6 +1123,15 @@ class MainWindow(QMainWindow):
         return assessments
 
     def _refresh_host_preparation(self) -> None:
+        if self._deployment_service.store.path.exists():
+            self._refresh_recorded_deployment()
+            return
+        production_page = self._backend_tab.production_vhdx
+        if self._production_service.manifest.path.exists() and production_page.snapshot["state"] == "NOT CREATED":
+            production_page.set_snapshot(dict(state="NEEDS REVIEW", created=0, verified=0, detached=0,
+                message="Production manifest found; read-only host/file inspection pending. No automatic attachment."))
+        if not self._inventory_received:
+            return  # Only a completed scan can establish that a reserved device is missing.
         page = self._backend_tab.host_preparation
         devices = self._connected_devices
         rows = {}
@@ -1104,7 +1186,6 @@ class MainWindow(QMainWindow):
         page.set_health_diagnostics(health_diagnostics)
         page.set_busy(self._storage_job_active())
         page.set_scanning(self._inventory_blocks_actions())
-        production_page = self._backend_tab.production_vhdx
         self._production_service.preparation = self._preparation_service
         hosts_ready = self._production_service.observe(devices)
         eligible, reason = self._production_service.gate(devices)
@@ -1112,16 +1193,109 @@ class MainWindow(QMainWindow):
         if production_page.snapshot.get("verified") and not self._production_service.verified_generation:
             production_page.set_snapshot(dict(production_page.snapshot, state="STALE", verified=0,
                 message="Production verification invalidated by changed host/safety evidence; explicit re-verification required."))
-        if self._production_service.manifest.path.exists() and production_page.snapshot["state"] == "NOT CREATED":
-            production_page.set_snapshot(dict(state="NEEDS REVIEW", created=0, verified=0, detached=0,
-                message="Production manifest found; read-only host/file inspection pending. No automatic attachment."))
         production_page.set_busy(self._storage_job_active(), scanning=self._inventory_blocks_actions())
         preview = production_page.render_preview(plan.preview)
         self._backend_tab.production_readiness.commands.setPlainText(preview)
         if self._selected_backend_name == self._vhdx_backend.name:
             self._backend_tab.preview.setPlainText(preview)
 
-    def _start_production_worker(self, operation, function):
+    def _refresh_recorded_deployment(self):
+        """Render persisted evidence and inventory without attaching or validating storage."""
+        self._production_scan_pending = False
+        tab = self._backend_tab
+        tab.storage_deployment.continuation_blocker = ""
+        busy = self._storage_job_active()
+        tab.host_preparation.set_deployment_lock(self.DEPLOYMENT_LOCK_REASON)
+        tab.production_vhdx.set_deployment_lock(self.DEPLOYMENT_LOCK_REASON)
+        tab.production_vhdx.set_prerequisites(False, self.DEPLOYMENT_LOCK_REASON)
+        tab.set_probe_running(True, backend_busy=busy)
+        recorded = None
+        status, stage = "RECOVERY REQUIRED", "UNTRUSTED"
+        try:
+            deployment_data = self._deployment_service.store.load()
+            recorded = deployment_data["deployment"]
+            if recorded is None:
+                raise ValueError("Deployment file contains no deployment evidence.")
+            stage = recorded["stage"]
+            status = "RECORDED COMPLETE — live inspection required" if recorded["status"] == "COMPLETE" else "RECOVERY REQUIRED"
+            tab.storage_deployment.set_result(dict(status=status, recorded=recorded, live=None))
+            if tab.storage_deployment.revisionable:
+                try:
+                    self._deployment_service._revision_source(deployment_data)
+                except Exception as error:
+                    tab.storage_deployment.continuation_blocker = str(error)
+                    tab.storage_deployment.set_result(dict(
+                        status=status, recorded=recorded, live=None, blockers=[str(error)]))
+            if tab.storage_deployment.finalizable and not tab.storage_deployment.continuation_blocker:
+                try:
+                    self._deployment_service._finalization_source(deployment_data)
+                except Exception as error:
+                    tab.storage_deployment.continuation_blocker = str(error)
+                    tab.storage_deployment.set_result(dict(
+                        status=status, recorded=recorded, live=None, blockers=[str(error)]))
+        except Exception as error:
+            log_exception("Deployment presentation", "Recorded deployment evidence is unavailable; actions remain locked.", error)
+            recorded = None
+            status, stage = "RECOVERY REQUIRED", "UNTRUSTED"
+            tab.storage_deployment.set_result(dict(status=status, recorded=None, live=None, blockers=[str(error)]))
+            tab.storage_deployment.recorded = True
+            tab.storage_deployment.continuable = False
+            tab.storage_deployment.continuation_blocker = str(error)
+            tab.storage_deployment.summary.setText("RECOVERY REQUIRED — untrusted deployment state")
+        tab.set_deployment_status(status, stage)
+        rows = {}
+        for slot in range(1, 5):
+            current = [d for d in self._model.devices() if d.slot == slot and d.is_connected]
+            device = current[0] if len(current) == 1 else None
+            rows[slot] = (device, "DEPLOYMENT LOCKED", self.DEPLOYMENT_LOCK_REASON +
+                          " Current inventory is displayed only; deployment review must prove identity again.")
+        connected = sum(row[0] is not None for row in rows.values())
+        inventory = (f"{connected}/4 hosts observed in current inventory. " if self._model.devices()
+                     else "Current host inventory is not yet available. ")
+        tab.host_preparation.set_state(rows,
+            f"{status} — last verified stage {stage}\n{inventory}"
+            "Host preparation is locked to protect deployment members.")
+        tab.host_preparation.set_identity_diagnostics(
+            {slot: "Current inventory is observational. Use deployment inspection/review for full identity proof."
+             for slot in rows}, set())
+        tab.host_preparation.set_connection_reviews(set())
+        tab.host_preparation.set_health_diagnostics(
+            {slot: "Inventory health is displayed in the table. Deployment review revalidates the exact host, file and pool relationships."
+             for slot in rows})
+        tab.host_preparation.set_busy(busy)
+        tab.host_preparation.set_scanning(self._inventory_blocks_actions())
+        try:
+            manifest = self._production_service.manifest.load()
+            if not manifest:
+                raise ValueError("Production manifest is unavailable for the recorded deployment.")
+            snapshot = self._production_service.snapshot(manifest, message=self.DEPLOYMENT_LOCK_REASON)
+            snapshot.update(state="DEPLOYMENT " + status, verified=0, detached=0,
+                            verification_available=False, resume_available=False)
+        except Exception as error:
+            log_exception("Deployment presentation", "Production manifest is unavailable; actions remain locked.", error)
+            snapshot = dict(state="NEEDS REVIEW", records_unavailable=True, message=str(error))
+            tab.storage_deployment.continuable = False
+            tab.storage_deployment.continuation_blocker = str(error)
+        tab.production_vhdx.set_snapshot(snapshot)
+        tab.set_recorded_deployment(
+            recorded, status, stage,
+            blockers=(tab.storage_deployment.continuation_blocker,),
+        )
+        tab.production_vhdx.progress.setText(self.DEPLOYMENT_LOCK_REASON)
+        tab.production_vhdx.set_busy(busy, scanning=self._inventory_blocks_actions())
+        if not busy:
+            if tab.storage_deployment.finalizable and not tab.storage_deployment.continuation_blocker:
+                tab.storage_deployment.progress.setText(
+                    "Verified mirror recorded. Review finishing setup: GPT initialization, a new partition, "
+                    "NTFS format and read/write verification."
+                )
+            else:
+                tab.storage_deployment.progress.setText(
+                    f"Recorded stage {stage}. Inspect live state or review continuation; no new operation is running."
+                )
+        tab.storage_deployment.set_busy(busy or self._inventory_blocks_actions())
+
+    def _start_production_worker(self, operation, function, *, notify=True):
         page = self._backend_tab.production_vhdx
         if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
             page.progress.setText("Production action not started: another operation/scan is active; concurrent request rejected.")
@@ -1140,12 +1314,25 @@ class MainWindow(QMainWindow):
         thread.failed.connect(self._production_failed)
         thread.finished.connect(self._production_finished)
         self._set_storage_controls_busy(True)
+        if notify:
+            title = {
+                "inspect": "Production VHDX inspection",
+                "verify": "Production VHDX verification",
+                "create": "Production VHDX creation",
+                "resume": "Production VHDX resume",
+                "review": "Review production VHDX creation",
+                "review_resume": "Review production VHDX resume",
+                "review_new_set": "Review new production set",
+            }[operation]
+            self._operation_feedback.begin(title)
+            self._operation_feedback.update(page.progress.text())
         try:
             thread.start()
         except Exception as error:
             self._production_thread = None
             thread.deleteLater()
             self._production_failed(str(error))
+            self._operation_feedback.finish()
             self._set_storage_controls_busy(False)
 
     def _review_production_creation(self):
@@ -1154,20 +1341,403 @@ class MainWindow(QMainWindow):
     def _review_production_resume(self):
         self._start_production_worker("review_resume", self._production_service.review_resume)
 
-    def _inspect_production_files(self):
-        self._start_production_worker("inspect", self._production_service.inspect)
+    def _review_new_production_set(self):
+        self._start_production_worker("review_new_set", self._production_service.review_new_set)
+
+    def _inspect_production_files(self, *, notify=True):
+        if self._deployment_service.store.path.exists():
+            self._open_storage_deployment()
+            self._inspect_storage_deployment()
+            return
+        self._start_production_worker("inspect", self._production_service.inspect, notify=notify)
 
     def _maybe_inspect_production(self):
+        if self._deployment_service.store.path.exists():
+            self._production_scan_pending = False
+            return
         if (self._production_scan_pending and not self._storage_job_active()
             and self._scan_thread is None and not self._closing):
             self._production_scan_pending = False
-            self._inspect_production_files()
+            self._inspect_production_files(notify=False)
+
+    def _open_storage_deployment(self):
+        self._selected_backend_name = self._vhdx_backend.name
+        self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
+        self._tabs.setCurrentWidget(self._backend_tab)
+        self._backend_tab.workflow_tabs.setCurrentWidget(self._backend_tab.storage_deployment)
+
+    def _review_storage_deployment(self):
+        self._selected_backend_name = self._vhdx_backend.name
+        self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
+        mode = self._backend_tab.storage_deployment.selected_mode()
+        self._start_deployment_worker("review", lambda log: self._deployment_service.review(log, mode=mode))
+
+    def _inspect_storage_deployment(self):
+        self._start_deployment_worker("inspect", self._deployment_service.inspect)
+
+    def _review_deployment_continuation(self):
+        self._selected_backend_name = self._vhdx_backend.name
+        self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
+        self._start_deployment_worker("continue_review", self._deployment_service.review_continuation)
+
+    def _review_deployment_revision(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("revision_review", self._deployment_service.review_revision)
+
+    def _review_storage_finalization(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("finalization_review", self._deployment_service.review_finalization)
+
+    def _start_array_recovery(self, action):
+        if self._storage_job_active() or self._closing or self._inventory_blocks_actions():
+            return
+        service = self._array_recovery_service
+        function = {'inspect': service.inspect, 'review': service.review, 'disconnect': service.prepare_disconnect,
+                    'continue_review': service.review_continuation, 'access_review': service.review_access,
+                    'log_review': service.review_logs,
+                    'reconcile_review': service.review_attachment_reconciliation}[action]
+        self._backend_tab.workflow_tabs.setCurrentWidget(self._backend_tab.array_recovery)
+        self._start_deployment_worker('recovery_' + action, function)
+
+    def _review_mode_change(self):
+        if self._storage_job_active() or self._closing or self._inventory_blocks_actions():
+            return
+        from usb_array_manager.ui.storage_mode_change import ModeChangeTargetDialog
+        page = self._backend_tab.storage_deployment
+        current = page.selected_mode()
+        if not page.mode_change_button.isEnabled() or current not in {'Mirror', 'Simple'}:
+            return
+        self._production_review_active = True
+        self._set_storage_controls_busy(True)
+        dialog = ModeChangeTargetDialog(current, self)
+        try:
+            mode = dialog.target_mode() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        finally:
+            dialog.deleteLater()
+            self._production_review_active = False
+            self._set_storage_controls_busy(False)
+        if mode is not None and not self._closing:
+            self._start_deployment_worker('mode_change_review', lambda log: self._mode_change_service.review(log, mode=mode))
+
+    def _confirm_mode_change(self, review):
+        from usb_array_manager.ui.storage_mode_change import ModeChangeDialog, ModeReconcileDialog
+        from usb_array_manager.services.mode_change_reconciliation import ModeReconcileReview
+        reconciling = isinstance(review, ModeReconcileReview)
+        dialog = ModeReconcileDialog(review, self) if reconciling else ModeChangeDialog(review, self)
+        try:
+            confirmation = dialog.confirmation() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        finally:
+            dialog.deleteLater()
+            self._production_review_active = False
+            self._set_storage_controls_busy(False)
+        if confirmation is not None and not self._closing:
+            execute = self._mode_change_service.reconcile if reconciling else self._mode_change_service.change
+            self._start_deployment_worker('mode_reconcile' if reconciling else 'mode_change', lambda log: execute(confirmation, log))
+        else:
+            self._backend_tab.storage_deployment.progress.setText('Layout-change confirmation cancelled. Existing array unchanged.')
+
+    def _review_mode_reconcile(self):
+        if self._storage_job_active() or self._closing or self._inventory_blocks_actions():
+            return
+        if not self._backend_tab.storage_deployment.mode_reconcile_button.isEnabled():
+            return
+        self._start_deployment_worker('mode_reconcile_review', self._mode_change_service.review_reconciliation)
+
+    def _review_deployment_reattachment(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("reattach_review", self._deployment_service.review_reattachment)
+
+    def _review_deployment_log_recovery(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("log_recovery_review", self._deployment_service.review_log_recovery)
+
+    def _review_deployment_attachment_resume(self):
+        self._open_storage_deployment()
+        self._start_deployment_worker("attachment_resume_review", self._deployment_service.review_attachment_resume)
+
+    def _start_deployment_worker(self, action, function):
+        if self._storage_job_active() or self._inventory_blocks_actions() or self._closing:
+            return
+        self._deployment_service.production = self._production_service
+        self._deployment_service.preparation = self._preparation_service
+        self._pending_deployment_review = None
+        self._pending_mode_change_review = None
+        self._deployment_action = action
+        page = self._backend_tab.storage_deployment
+        self._recovery_worker_active = action.startswith('recovery_')
+        self._array_recovery_action = action if self._recovery_worker_active else None
+        if self._recovery_worker_active and action != 'recovery_refresh':
+            self._array_refresh_outcome = None
+            self._array_refresh_pending = False
+            self._backend_tab.array_recovery.set_outcome('')
+        thread = ProductionWorker("deployment-" + action, function, self)
+        self._production_thread = thread
+        thread.progress.connect(self._deployment_progress)
+        thread.completed.connect(lambda result: self._deployment_completed(action, result))
+        thread.failed.connect(self._deployment_failed)
+        thread.finished.connect(self._deployment_finished)
+        self._set_storage_controls_busy(True)
+        operation = {
+            "finalization_review": "Storage Spaces finishing setup review",
+            "finalize": "Storage Spaces finishing verified mirror setup",
+            "recovery_refresh": "Updating existing array status",
+        }.get(action, "Storage Spaces " + action)
+        self._operation_feedback.begin(operation)
+        if action in {"finalization_review", "finalize"}:
+            page.progress.setText(
+                ("Reviewing" if action == "finalization_review" else "Finishing")
+                + " verified mirror setup: GPT initialization, new partition, NTFS format and read/write verification…"
+            )
+        else:
+            page.progress.setText("Starting " + action + "…")
+        if action == 'recovery_refresh':
+            self._backend_tab.array_recovery.set_activity(
+                'Checking current status and the next action automatically. No recovery action is being performed.'
+            )
+        try:
+            thread.start()
+        except Exception as error:
+            self._deployment_failed(str(error))
+            self._deployment_finished()
+
+    def _deployment_progress(self, report):
+        message = report.get("message", "") if isinstance(report, dict) else str(report)
+        self._backend_tab.storage_deployment.progress.setText(message)
+        self._operation_feedback.update(message)
+        if getattr(self, '_recovery_worker_active', False):
+            self._backend_tab.array_recovery.set_activity(message)
+        self._log("Storage deployment", message)
+
+    def _deployment_completed(self, action, result):
+        page = self._backend_tab.storage_deployment
+        if action in {'mode_change_review', 'mode_reconcile_review'}:
+            self._pending_mode_change_review = result
+            page.summary.setText('PC-ONLY RECONCILIATION READY — keep old array; awaiting human confirmation'
+                                 if action == 'mode_reconcile_review' else 'ERASE-AND-CREATE PLAN READY — awaiting human confirmation')
+            page.details.setPlainText(result.describe())
+            self._operation_feedback.notify = False
+            self._operation_feedback.result(True, 'Exact existing old array reviewed; PC records only; no storage changed.'
+                                            if action == 'mode_reconcile_review' else
+                                            'Exact existing array and new layout reviewed; no storage changed.')
+            return
+        if action in {'mode_change', 'mode_reconcile'}:
+            self._array_refresh_pending = True
+            self._array_refresh_outcome = 'Previous layout change result: ' + result['status']
+            self._backend_tab.array_recovery.set_outcome(self._array_refresh_outcome)
+        if action == 'mode_reconcile':
+            result = dict(status='COMPLETE', recorded=result['restored_deployment'],
+                          live=result['observation']['live'], blockers=[])
+        if action.startswith('recovery_'):
+            recovery_page = self._backend_tab.array_recovery
+            if action == 'recovery_execute':
+                self._array_refresh_pending = True
+                self._array_refresh_outcome = 'Previous operation result: ' + result['status']
+                recovery_page.set_outcome(self._array_refresh_outcome)
+                self._operation_feedback.notify = False
+                self._operation_feedback.result(
+                    result['status'] in {'RECOVERED', 'ACCESS REQUIRED', 'LOGS RECOVERED', 'RECONCILED'},
+                    'Checking current status and next action…',
+                )
+                return
+            reviewing = action in {'recovery_review', 'recovery_continue_review', 'recovery_access_review',
+                                   'recovery_log_review', 'recovery_reconcile_review'}
+            self._pending_array_recovery_review = result if reviewing else None
+            if not reviewing:
+                recovery_page.set_result(result.get('result', result))
+                recovery_page.set_busy(True)
+            if action == 'recovery_refresh':
+                recovery_page.set_outcome(self._array_refresh_outcome or '')
+                message = result['status'] + '. ' + recovery_page.next_action()
+                self._operation_feedback.result(result['status'] in {'RECOVERED', 'READY TO REATTACH'}, message)
+                self._log('Array recovery follow-up', message)
+                return
+            if reviewing:
+                self._operation_feedback.notify = False
+            self._operation_feedback.result(reviewing or result['status'] in {'RECOVERED','READY TO REATTACH','LOGS RECOVERED'},
+                                            'Recovery review ready' if reviewing else result['status'] + '. ' + recovery_page.next_action())
+            return
+        if action in {"review", "continue_review", "revision_review", "finalization_review", "reattach_review", "attachment_resume_review", "log_recovery_review"}:
+            self._pending_deployment_review = result
+            page.summary.setText(
+                "PRECHECK READY — existing pool verified; remaining stages awaiting confirmation"
+                if action == "continue_review" else "PRECHECK READY — exact four-member plan awaiting human confirmation"
+            )
+            page.details.setPlainText(result.describe())
+            if action == "revision_review":
+                page.summary.setText("REVISED 48 GiB PRECHECK READY — awaiting new human confirmation")
+            if action == "finalization_review":
+                page.summary.setText(
+                    "VERIFIED MIRROR PRECHECK READY — GPT initialization, new partition, NTFS format "
+                    "and read/write verification await human confirmation"
+                )
+            if action == "reattach_review":
+                page.summary.setText("ATTACHMENT-ONLY PRECHECK READY — awaiting separate human confirmation")
+            if action == "attachment_resume_review":
+                page.summary.setText("PARTIAL REATTACHMENT PRECHECK READY — verified prefix preserved; awaiting separate human confirmation")
+            if action == "log_recovery_review":
+                page.summary.setText("VHDX LOG RECOVERY PRECHECK READY — backups and disposable-copy tests prepared; awaiting separate human confirmation")
+            self._operation_feedback.notify = False
+            self._operation_feedback.result(True, "Exact plan reviewed; awaiting human confirmation.")
+            return
+        if action in {"deploy", "continue", "revise", "finalize", "mode_change"}:
+            result = dict(status=result["status"], recorded=result, live=result["observed"], blockers=[])
+        attached = action in {"reattach", "attachment_resume"}
+        logs_recovered = action == "log_recovery" and result.get("status") == "LOGS RECOVERED"
+        if action == "log_recovery":
+            recovery = result
+            result = dict(status=recovery["status"], recorded=self._deployment_service.store.load()["deployment"],
+                          live=None, log_recovery=recovery, blockers=[])
+        if attached:
+            recovery = result
+            pool = recovery["observed"]["pool"]
+            result = dict(status="RECOVERY REQUIRED", recorded=self._deployment_service.store.load()["deployment"],
+                          live=dict(pool_candidates=[dict(id=pool["id"], member_ids=pool["member_ids"], mirrors=[])]),
+                          attachment_recovery=recovery,
+                          blockers=["Original attachments and exact pool verified. Review the 48 GiB plan separately; mirror/NTFS are not created by reattachment."])
+        if self._deployment_service.store.path.exists():
+            self._refresh_recorded_deployment()
+        page.set_result(result)
+        if result.get("recorded"):
+            status = result["recorded"]["status"] if action == "log_recovery" else result["status"]
+            self._backend_tab.set_deployment_status(status, result["recorded"]["stage"])
+        page.set_busy(True)
+        if logs_recovered:
+            page.progress.setText("VHDX logs recovered and original identities verified. Review reattaching the original four VHDXs separately.")
+        else:
+            page.progress.setText(result["status"] + (" — " + "; ".join(result.get("blockers", [])) if result.get("blockers") else ""))
+        self._operation_feedback.result(logs_recovered or attached or result["status"] in {"COMPLETE", "NOT DEPLOYED"}, page.progress.text())
+
+    def _deployment_failed(self, message):
+        if getattr(self, '_deployment_action', None) in {'mode_change', 'mode_reconcile'}:
+            self._array_refresh_pending = True
+            self._array_refresh_outcome = 'Previous layout change error: ' + message
+            self._backend_tab.array_recovery.set_outcome(self._array_refresh_outcome)
+        if getattr(self, '_recovery_worker_active', False):
+            self._pending_array_recovery_review = None
+            page = self._backend_tab.array_recovery
+            if self._array_recovery_action == 'recovery_execute':
+                self._array_refresh_pending = True
+                self._array_refresh_outcome = 'Previous operation stopped: ' + message
+                page.set_outcome(self._array_refresh_outcome)
+                page.set_busy(True)
+                self._operation_feedback.notify = False
+            else:
+                page.set_result(dict(status='RECOVERY REQUIRED', slots={}, blockers=[message]))
+                page.set_busy(True)
+                if self._array_recovery_action == 'recovery_refresh':
+                    page.set_outcome((self._array_refresh_outcome or '') + '\nAutomatic status check failed. Use Inspect existing array to retry.')
+            self._operation_feedback.result(False, message)
+            self._log('Array recovery failed', message)
+            return
+        page = self._backend_tab.storage_deployment
+        if self._deployment_service.store.path.exists():
+            self._refresh_recorded_deployment()
+            page.recorded = True
+            try:
+                recorded = self._deployment_service.store.load()["deployment"]
+                page.set_result(dict(status="RECOVERY REQUIRED", recorded=recorded,
+                                     live=None, blockers=[message]))
+            except Exception as error:
+                page.continuable = False
+                page.continuation_blocker = str(error)
+                page.details.setPlainText(message)
+            page.set_busy(True)
+        page.progress.setText("Deployment requires review — " + message)
+        page.summary.setText("BLOCKED / RECOVERY REQUIRED")
+        self._operation_feedback.result(False, message)
+        self._log("Storage deployment failed", message)
+
+    def _deployment_finished(self):
+        thread, self._production_thread = self._production_thread, None
+        if thread:
+            thread.deleteLater()
+        self._operation_feedback.finish()
+        if self._array_refresh_pending and not self._closing:
+            # Only an explicit recovery execution queues this one read-only check.
+            # Refresh, navigation and cancelled reviews never queue another worker.
+            self._array_refresh_pending = False
+            self._start_deployment_worker('recovery_refresh', self._array_recovery_service.inspect)
+            if self._production_thread is None:
+                self._backend_tab.array_recovery.set_outcome('Automatic status check could not start. Use Inspect existing array when the current scan finishes.')
+                self._set_storage_controls_busy(False)
+            return
+        mode_review = getattr(self, '_pending_mode_change_review', None)
+        self._pending_mode_change_review = None
+        if mode_review is not None and not self._closing:
+            self._production_review_active = True
+            self._set_storage_controls_busy(True)
+            QTimer.singleShot(0, lambda: self._confirm_mode_change(mode_review))
+            return
+        review, self._pending_deployment_review = self._pending_deployment_review, None
+        if review is not None and not self._closing:
+            self._production_review_active = True
+            self._set_storage_controls_busy(True)
+            QTimer.singleShot(0, lambda: self._confirm_storage_deployment(review))
+            return
+        self._set_storage_controls_busy(False)
+        pending_recovery = getattr(self, '_pending_array_recovery_review', None)
+        self._pending_array_recovery_review = None
+        if pending_recovery is not None and not self._closing:
+            from usb_array_manager.ui.array_recovery import RecoveryDialog
+            from usb_array_manager.services.array_log_recovery import ArrayLogReview
+            self._production_review_active = True
+            self._set_storage_controls_busy(True)
+            recovering_logs = isinstance(pending_recovery,ArrayLogReview)
+            dialog = LogRecoveryDialog(pending_recovery,self) if recovering_logs else RecoveryDialog(pending_recovery, self)
+            confirmation = None
+            try:
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    confirmation = dialog.confirmation()
+            finally:
+                dialog.deleteLater()
+                self._production_review_active = False
+                self._set_storage_controls_busy(False)
+            if confirmation is not None:
+                execute = (self._array_recovery_service.recover_logs if recovering_logs else
+                           self._array_recovery_service.reconcile_attachments if pending_recovery.payload.get('attachment_reconciliation') else
+                           self._array_recovery_service.restore_access if pending_recovery.payload.get('completion') else
+                           self._array_recovery_service.continue_recovery if pending_recovery.payload.get('continuation')
+                           else self._array_recovery_service.recover)
+                self._start_deployment_worker('recovery_execute', lambda log: execute(confirmation, log))
+        if self._closing:
+            QTimer.singleShot(0, self.close)
+
+    def _confirm_storage_deployment(self, review):
+        resuming_attachments = isinstance(review, AttachmentResumeReview)
+        reattaching = isinstance(review, AttachmentReview)
+        recovering_logs = isinstance(review, LogRecoveryReview)
+        dialog = (AttachmentResumeDialog(review, self) if resuming_attachments else
+                  LogRecoveryDialog(review, self) if recovering_logs else
+                  AttachmentDialog(review, self) if reattaching else DeploymentDialog(review, self))
+        try:
+            confirmation = dialog.confirmation() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        finally:
+            dialog.deleteLater()
+            self._production_review_active = False
+        self._set_storage_controls_busy(False)
+        if confirmation is not None and not self._closing:
+            finishing = bool(review.payload.get("finalization"))
+            continuing = bool(review.payload.get("continuation"))
+            revised = bool(review.payload.get("revision"))
+            execute = (self._deployment_service.resume_attachments if resuming_attachments else
+                       self._deployment_service.recover_logs if recovering_logs else
+                       self._deployment_service.reattach_members if reattaching else
+                       self._deployment_service.finalize_deployment if finishing else self._deployment_service.revise_deployment if revised else
+                       self._deployment_service.continue_deployment if continuing else self._deployment_service.deploy)
+            self._start_deployment_worker(
+                "attachment_resume" if resuming_attachments else "log_recovery" if recovering_logs else "reattach" if reattaching else
+                "finalize" if finishing else "revise" if revised else "continue" if continuing else "deploy",
+                lambda log: execute(confirmation, log)
+            )
+        else:
+            self._backend_tab.storage_deployment.progress.setText("Deployment confirmation cancelled.")
 
     def _production_progress(self, message):
         snapshot = None
         if isinstance(message, dict):
             snapshot, message = message.get("manifest"), message["message"]
         self._backend_tab.production_vhdx.progress.setText(message)
+        self._operation_feedback.update(message)
         self._log("Production VHDX files", message)
         if snapshot is not None:
             self._backend_tab.production_vhdx.set_snapshot(self._production_snapshot(snapshot))
@@ -1177,14 +1747,35 @@ class MainWindow(QMainWindow):
 
     def _production_completed(self, result):
         operation = self._production_thread.operation
-        if operation in {"review", "review_resume"}:
+        if operation in {"review", "review_resume", "review_new_set"}:
             self._pending_production_review = result
+            self._operation_feedback.notify = False
+            self._operation_feedback.result(True, "Review complete; awaiting confirmation.")
             return
         snapshot = result
         self._backend_tab.production_vhdx.set_snapshot(snapshot)
         self._production_progress(snapshot.get("message", "Production file operation completed."))
+        if operation == "inspect":
+            success = snapshot["state"] == "NOT CREATED" or (
+                snapshot["state"] in {"READY", "STALE"}
+                and snapshot.get("inspection_complete") is True
+                and snapshot.get("created") == 4
+                and snapshot.get("detached") == 4
+                and snapshot.get("verification_available") is True
+            )
+        else:
+            success = (
+                snapshot["state"] == "READY"
+                and snapshot.get("verified") == 4
+                and snapshot.get("created") == 4
+                and snapshot.get("detached") == 4
+            )
+        self._operation_feedback.result(
+            success, self._backend_tab.production_vhdx.progress.text()
+        )
 
     def _production_failed(self, message):
+        self._operation_feedback.result(False, message)
         self._production_progress("FAILED / NEEDS REVIEW: " + message)
         self._production_scan_pending = True
         try:
@@ -1199,6 +1790,7 @@ class MainWindow(QMainWindow):
         self._production_thread = None
         operation = thread.operation
         thread.deleteLater()
+        self._operation_feedback.finish()
         review, self._pending_production_review = self._pending_production_review, None
         if review is not None and not self._closing:
             self._production_review_active = True
@@ -1237,6 +1829,7 @@ class MainWindow(QMainWindow):
             page.progress.setText("Verification not started: another operation or scan is active.")
             return
         generation = page.snapshot.get("generation")
+        manifest_digest = page.snapshot.get("manifest_digest")
         if not page.snapshot.get("verification_available", page.snapshot["state"] in {"READY", "STALE"}) or not generation:
             page.progress.setText("A complete owned production manifest must pass read-only inspection first.")
             return
@@ -1249,7 +1842,7 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
             self._production_review_active = False
         if phrase and not self._closing:
-            self._start_production_worker("verify", lambda log: self._production_service.verify_existing(phrase, generation, log))
+            self._start_production_worker("verify", lambda log: self._production_service.verify_existing(phrase, generation, log, expected_manifest_digest=manifest_digest))
         else:
             page.progress.setText("Production verification cancelled; no attachment started.")
             self._set_storage_controls_busy(False)
@@ -1406,6 +1999,7 @@ class MainWindow(QMainWindow):
         self._host_thread.failed.connect(self._host_failed)
         self._host_thread.finished.connect(self._host_finished)
         self._set_storage_controls_busy(True)
+        self._operation_feedback.begin(f"Slot {slot} · {action}")
         try:
             self._host_thread.start()
         except Exception as error:
@@ -1415,8 +2009,11 @@ class MainWindow(QMainWindow):
             page.end_action()
             self._set_storage_controls_busy(False)
             self._log("Host preparation", str(error))
+            self._operation_feedback.result(False, str(error))
+            self._operation_feedback.finish()
 
     def _host_progress(self, message):
+        self._operation_feedback.update(message)
         self._backend_tab.host_preparation.progress.setText(message)
         page = self._backend_tab.host_preparation
         if self._host_thread is not None:
@@ -1434,9 +2031,11 @@ class MainWindow(QMainWindow):
         self._refresh_backend_assessments(set())
         action = ("NTFS connection recheck" if self._host_thread.connection_review else "Identity recording" if self._host_thread.identity_only else "Host preparation" if self._host_thread.confirmation else "Read-only recheck") if self._host_thread else "Host action"
         self._host_progress(f"Slot {target.slot}: {action} completed successfully. Review current status; no other member was started.")
+        self._operation_feedback.result(True, self._backend_tab.host_preparation.progress.text())
         self._log("Host preparation", "Readiness and production sizing recalculated from current host measurements; fresh four-member validation required.")
 
     def _host_failed(self, message):
+        self._operation_feedback.result(False, message)
         self._host_progress("FAILED / NEEDS REVIEW: " + message)
         self._refresh_host_preparation()
         QMessageBox.warning(self, "Host preparation stopped — review required", message + "\nNo other member will be started. Inventory will refresh; no automatic reformat.")
@@ -1449,6 +2048,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.host_preparation.end_action()
         self._set_storage_controls_busy(False)
         self._refresh_host_preparation()
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
         else:
@@ -1509,7 +2109,9 @@ class MainWindow(QMainWindow):
 
     def _launch_vhdx_thread(self, device: StorageDevice, performance: bool) -> bool:
         try:
-            self._active_probe_receipt = self._probe_cleanup_gate.begin(device, performance)
+            with bind_operation("vhdx.performance" if performance else "vhdx.probe",
+                                slot=device.slot) as operation_id:
+                self._active_probe_receipt = self._probe_cleanup_gate.begin(device, performance)
         except Exception as error:
             self._log("VHDX cleanup authorization", str(error))
             QMessageBox.warning(self, "VHDX probe blocked", str(error))
@@ -1519,20 +2121,27 @@ class MainWindow(QMainWindow):
         self._selected_backend_name = self._vhdx_backend.name
         self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
         self._vhdx_thread = VhdxProbeThread(device, performance, self)
+        self._vhdx_thread.operation_id = operation_id
         self._vhdx_thread.probe_finished.connect(self._vhdx_probe_finished)
         self._vhdx_thread.probe_failed.connect(self._vhdx_probe_failed)
         self._vhdx_thread.diagnostic.connect(
             lambda message: self._log("VHDX DiskPart", message)
         )
+        self._vhdx_thread.diagnostic.connect(self._operation_feedback.update)
         self._vhdx_thread.finished.connect(self._vhdx_thread_finished)
         self._set_storage_controls_busy(True)
+        if self._vhdx_batch is None:
+            self._operation_feedback.begin(f"Slot {device.slot} VHDX {action}")
         self._log("VHDX probe", f"Started Slot {device.slot} {action}; VHDX size 8 GiB (expandable).")
         self._vhdx_thread.start()
         return True
 
     def _vhdx_probe_finished(self, result: VhdxProbeResult) -> None:
         try:
-            self._probe_cleanup_gate.complete(self._active_probe_receipt, result)
+            worker = self._vhdx_thread
+            with bind_operation("vhdx.performance" if getattr(worker, "_performance", False) else "vhdx.probe",
+                                slot=result.slot, operation_id=getattr(worker, "operation_id", None)):
+                self._probe_cleanup_gate.complete(self._active_probe_receipt, result)
         except ProbeCleanupBlocked as error:
             self._log("VHDX cleanup persistence", str(error))
             QMessageBox.warning(self, "VHDX cleanup state blocked", str(error))
@@ -1584,8 +2193,14 @@ class MainWindow(QMainWindow):
             self._backend_tab.set_batch_progress(
                 f"Slot {result.slot}: {result.status} — cleanup: {result.cleanup_status}"
             )
+            clear = not (self._cleanup_ui_reason or result.leftover_path)
+            self._operation_feedback.result(
+                result.status == SUPPORTED and clear,
+                self._backend_tab.batch_progress.text(),
+            )
 
     def _vhdx_probe_failed(self, message: str) -> None:
+        self._operation_feedback.result(False, message)
         # Keep the durable RUNNING receipt: no cleanup result was proven.
         self._active_probe_receipt = None
         self._update_cleanup_ui()
@@ -1613,6 +2228,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._start_next_vhdx_batch_step)
             return
         self._set_storage_controls_busy(False)
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
 
@@ -1733,6 +2349,7 @@ class MainWindow(QMainWindow):
         self._backend_tab.batch_cancel_button.setVisible(True)
         self._backend_tab.batch_cancel_button.setEnabled(True)
         self._set_storage_controls_busy(True)
+        self._operation_feedback.begin(f"VHDX batch {action}", popup=False)
         self._log("VHDX batch", f"Started {action}, {runs} run(s) per slot, sequentially.")
         self._start_next_vhdx_batch_step()
 
@@ -1763,7 +2380,8 @@ class MainWindow(QMainWindow):
         if self._probe_cleanup_blocked():
             return
         try:
-            tokens = self._probe_cleanup_gate.begin_together(devices)
+            with bind_operation("vhdx.together") as operation_id:
+                tokens = self._probe_cleanup_gate.begin_together(devices)
         except Exception as error:
             self._log("Four-member cleanup authorization", str(error))
             QMessageBox.warning(self, "Four-member validation blocked", str(error))
@@ -1773,17 +2391,20 @@ class MainWindow(QMainWindow):
         self._selected_backend_name = self._vhdx_backend.name
         self._backend_tab.backend_selector.setCurrentText(self._selected_backend_name)
         self._together_thread = VhdxTogetherThread(devices, self)
+        self._together_thread.operation_id = operation_id
         gate = self._probe_cleanup_gate
         self._together_thread.receipt_callback = lambda member: gate.update_together(tokens, member)
         self._together_thread.saved_plan = self._saved_raid10_plan
         self._together_thread.validation_finished.connect(self._vhdx_together_result)
         self._together_thread.validation_failed.connect(self._vhdx_together_failed)
         self._together_thread.progress.connect(self._backend_tab.set_batch_progress)
+        self._together_thread.progress.connect(self._operation_feedback.update)
         self._together_thread.diagnostic.connect(lambda message: self._log("Four-member validation", message))
         self._together_thread.finished.connect(self._vhdx_together_finished)
         self._backend_tab.show_together_started()
         self._backend_tab.batch_cancel_button.setVisible(False)
         self._set_storage_controls_busy(True)
+        self._operation_feedback.begin("Four-member 8 GiB validation")
         try:
             self._together_thread.start()
         except Exception as error:
@@ -1791,10 +2412,12 @@ class MainWindow(QMainWindow):
             self._vhdx_together_finished()
 
     def _vhdx_together_result(self, result: VhdxTogetherResult) -> None:
+        persistence_error = ""
         devices = self._together_thread.devices if self._together_thread is not None else ()
         plan = getattr(self._together_thread, "saved_plan", None)
         try:
-            self._probe_cleanup_gate.complete_together(self._active_together_receipts, result)
+            with bind_operation("vhdx.together", operation_id=getattr(self._together_thread, "operation_id", None)):
+                self._probe_cleanup_gate.complete_together(self._active_together_receipts, result)
         except Exception as error:
             # Never publish READY before the cleanup outcome is durably saved.
             self._together_cleanup_blocker = f"Four-member cleanup outcome could not be saved: {error}"
@@ -1807,6 +2430,7 @@ class MainWindow(QMainWindow):
             self._host_validation_at = validation["at"] if validation else None
         except Exception as error:
             self._host_validation_at = None
+            persistence_error = str(error)
             self._log("Host preparation validation", str(error))
         try:
             ambiguous = self._slot_store.ambiguous_slots(self._connected_devices)
@@ -1828,8 +2452,13 @@ class MainWindow(QMainWindow):
             )
             QMessageBox.critical(self, "VHDX cleanup required", self._together_cleanup_blocker)
         self._update_cleanup_ui()
+        self._operation_feedback.result(
+            result.status == "READY" and not (self._cleanup_ui_reason or persistence_error),
+            persistence_error or self._cleanup_ui_reason or result.explanation,
+        )
 
     def _vhdx_together_failed(self, message: str) -> None:
+        self._operation_feedback.result(False, message)
         self._vhdx_backend.record_together(None)
         try:
             ambiguous = self._slot_store.ambiguous_slots(self._connected_devices)
@@ -1849,6 +2478,7 @@ class MainWindow(QMainWindow):
             self._together_thread.deleteLater()
         self._together_thread = None
         self._set_storage_controls_busy(False)
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
 
@@ -1954,6 +2584,7 @@ class MainWindow(QMainWindow):
         thread.failed.connect(self._cleanup_recheck_failed)
         thread.finished.connect(self._cleanup_recheck_finished)
         self._set_storage_controls_busy(True)
+        self._operation_feedback.begin("Read-only cleanup check")
         page.set_cleanup_recheck_status(
             "Checking cleanup… You can continue browsing the other tabs.",
             "This check reads storage evidence. It does not detach, delete, format or repair storage. "
@@ -1972,6 +2603,7 @@ class MainWindow(QMainWindow):
         if self._cleanup_thread is not None:
             message = progress.get("message", "") if isinstance(progress, dict) else str(progress)
             self._backend_tab.cleanup_recheck_status.setText(message)
+            self._operation_feedback.update(message)
 
     def _cleanup_rechecked(self, message):
         if self._cleanup_thread is not None:
@@ -2022,7 +2654,12 @@ class MainWindow(QMainWindow):
             self._cleanup_rechecked(outcome[1])
         else:
             self._cleanup_recheck_failed(outcome[1] if outcome else "Cleanup worker ended without a verified result.")
+        self._operation_feedback.result(
+            bool(outcome and outcome[0] == "completed" and not self._cleanup_ui_reason),
+            self._backend_tab.cleanup_recheck_status.text(),
+        )
         self._set_storage_controls_busy(self._storage_job_active())
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
 
@@ -2108,6 +2745,11 @@ class MainWindow(QMainWindow):
         self._backend_tab.set_performance_batch_results(state.completed)
         self._backend_tab.batch_cancel_button.setVisible(False)
         self._vhdx_batch = None
+        self._operation_feedback.result(
+            count == len(state.devices) and not (state.cancelled or state.stop_reason or self._cleanup_ui_reason),
+            "\n".join(lines),
+        )
+        self._operation_feedback.finish()
         self._set_storage_controls_busy(False)
         self._log("VHDX batch summary", "\n".join(lines))
         if self._closing:
@@ -2199,6 +2841,8 @@ class MainWindow(QMainWindow):
         self._progress.setVisible(True)
         self._cancel_benchmark_button.setVisible(True)
         self._set_storage_controls_busy(True)
+        if self._benchmark_batch is None:
+            self._operation_feedback.begin(f"Benchmark Slot {device.slot}", popup=False)
         self._benchmarks_tab.status.setStyleSheet("")
         if self._benchmark_batch is None:
             self._benchmarks_tab.status.setText(
@@ -2263,6 +2907,7 @@ class MainWindow(QMainWindow):
             runs=runs,
             include_random_4k=random_checkbox.isChecked(),
         )
+        self._operation_feedback.begin("Benchmark all slots", popup=False)
         self._set_storage_controls_busy(True)
         self._progress.setVisible(True)
         self._cancel_benchmark_button.setVisible(True)
@@ -2379,6 +3024,11 @@ class MainWindow(QMainWindow):
         if state.stop_reason:
             summary += f"\n{state.stop_reason}"
         self._benchmark_batch = None
+        self._operation_feedback.result(
+            not (cancelled or state.failures or state.stop_reason) and len(state.completed) == len(state.devices),
+            summary,
+        )
+        self._operation_feedback.finish()
         self._progress.setVisible(False)
         self._cancel_benchmark_button.setVisible(False)
         self._cancel_benchmark_button.setEnabled(True)
@@ -2403,6 +3053,7 @@ class MainWindow(QMainWindow):
         state = self._benchmark_batch
         if state is None:
             self._benchmarks_tab.status.setText(message)
+            self._operation_feedback.update(message, percent)
             return
         if state.cancelled:
             return
@@ -2411,6 +3062,7 @@ class MainWindow(QMainWindow):
             f"Benchmarking Slot {device.slot} of {len(state.devices)} — run "
             f"{state.run_index + 1} of {state.runs}: {message}"
         )
+        self._operation_feedback.update(self._benchmarks_tab.status.text(), percent)
 
     def _cancel_benchmark(self) -> None:
         if self._benchmark_batch is not None:
@@ -2441,6 +3093,7 @@ class MainWindow(QMainWindow):
             )
             return
         self._save_benchmark_result(result)
+        self._operation_feedback.result(True, f"Slot {result.slot}: benchmark complete")
         self._set_benchmark_results_on_models()
         self._benchmarks_tab.status.setText(
             f"Slot {result.slot}: {result.qualification} — benchmark complete"
@@ -2491,6 +3144,7 @@ class MainWindow(QMainWindow):
             "Benchmark failed; temporary-file cleanup was attempted."
         )
         self._log("Benchmark error", message)
+        self._operation_feedback.result(False, message)
         QMessageBox.warning(self, "Benchmark failed", message)
 
     def _benchmark_cancelled(self) -> None:
@@ -2502,6 +3156,7 @@ class MainWindow(QMainWindow):
             "Benchmark cancelled; temporary file deleted."
         )
         self._log("Benchmark", "Benchmark cancelled; temporary file deleted.")
+        self._operation_feedback.result(False, "Benchmark cancelled; temporary file deleted.")
 
     def _benchmark_finished(self) -> None:
         thread = self._benchmark_thread
@@ -2515,6 +3170,7 @@ class MainWindow(QMainWindow):
         self._cancel_benchmark_button.setVisible(False)
         self._cancel_benchmark_button.setEnabled(True)
         self._set_storage_controls_busy(False)
+        self._operation_feedback.finish()
         if self._closing:
             QTimer.singleShot(0, self.close)
 
@@ -2525,6 +3181,8 @@ class MainWindow(QMainWindow):
         self._scan_background = False
         if not background:
             self._backend_tab.host_preparation.set_scanning(False)
+            self._backend_tab.storage_deployment.set_busy(self._storage_job_active())
+            self._backend_tab.array_recovery.set_busy(self._storage_job_active())
             self._backend_tab.production_vhdx.set_busy(self._storage_job_active(), scanning=False)
         self._refresh_button.setEnabled(not self._storage_job_active())
         if thread is not None:
@@ -2546,8 +3204,10 @@ class MainWindow(QMainWindow):
         self._native_filter_installed = False
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        log_event("Application", f"Close requested; active storage worker={self._storage_job_active()}")
         scan_running = self._scan_thread is not None and self._scan_thread.isRunning()
+        log_event("Application", f"Close requested; active storage worker={self._storage_job_active()}; inventory scan={scan_running}")
+        safety_event("application_close", result="requested",
+                     details={"storage_worker": self._storage_job_active(), "inventory_scan": scan_running})
         if scan_running or self._storage_job_active():
             self._closing = True
             self._device_change_timer.stop()
@@ -2568,14 +3228,20 @@ class MainWindow(QMainWindow):
                 self._benchmarks_tab.status.setText("Read-only cleanup inspection is finishing; no files are being deleted.")
             elif self._connection_thread is not None or self._connection_review_active:
                 self._status.setText("Waiting for drive connection review to finish…")
+            elif scan_running and not self._storage_job_active():
+                self._status.setText("Waiting for the read-only inventory check to finish…")
+                self._benchmarks_tab.status.setText("The inventory check is finishing.")
             else:
                 self._status.setText("Waiting for production verification/detach; persistent files will be retained…" if self._production_thread else "Waiting for host preparation to finish safely…" if self._host_thread else "Finishing safely and deleting temporary files…")
                 self._benchmarks_tab.status.setText(
                     "Finishing safely and deleting temporary files…"
                 )
             event.ignore()
+            safety_event("application_close", result="deferred",
+                         details={"storage_worker": self._storage_job_active(), "inventory_scan": scan_running})
             return
         self._remove_native_event_filter()
+        safety_event("application_close", result="accepted")
         event.accept()
 
 

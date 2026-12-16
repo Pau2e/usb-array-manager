@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "USB Array Manager runtime event v1",
+  "type": "object",
+  "required": ["schema_version", "timestamp", "event_type", "session_id", "app_version", "git_revision", "operation_id", "operation_type", "slot", "precondition", "result", "cleanup", "details", "traceback"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "event_type": {"type": "string", "minLength": 1},
+    "session_id": {"type": "string", "minLength": 1},
+    "app_version": {"type": "string"},
+    "git_revision": {"type": ["string", "null"], "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"},
+    "operation_id": {"type": "string", "minLength": 1},
+    "operation_type": {"type": "string", "minLength": 1},
+    "slot": {"type": ["integer", "null"]},
+    "precondition": {"description": "The check associated with this observation, where applicable."},
+    "result": {"description": "Service or operation outcome, including returned failure results."},
+    "cleanup": {"description": "Temporary cleanup outcome or per-member outcomes, when available."},
+    "details": {"description": "Event-specific machine-readable evidence."},
+    "traceback": {"type": ["string", "null"]}
+  }
+}

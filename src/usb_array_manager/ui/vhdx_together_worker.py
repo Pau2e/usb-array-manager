@@ -6,7 +6,7 @@ from PySide6.QtCore import QThread, Signal
 
 from usb_array_manager.models.storage_device import StorageDevice
 from usb_array_manager.services.vhdx_together import validate_vhdxs_together
-from usb_array_manager.services.application_logging import log_event, log_exception
+from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception
 
 
 class VhdxTogetherThread(QThread):
@@ -20,6 +20,7 @@ class VhdxTogetherThread(QThread):
         self.devices = devices
         self._cancel_event = threading.Event()
         self.receipt_callback = None
+        self.operation_id = None
 
     def cancel(self) -> None:
         # The service observes this between stages; its cleanup never cancels.
@@ -27,6 +28,10 @@ class VhdxTogetherThread(QThread):
         self._cancel_event.set()
 
     def run(self) -> None:
+        with bind_operation("vhdx.together", operation_id=self.operation_id):
+            self._run_validation()
+
+    def _run_validation(self) -> None:
         log_event("Four-member validation worker", f"Started: devices={self.devices!r}")
         try:
             result = validate_vhdxs_together(

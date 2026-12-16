@@ -78,7 +78,7 @@ def file_stamp(path):
     return (value.st_size, value.st_mtime_ns)
 
 
-def observe_production_files(manifest, runner_factory):
+def observe_production_files(manifest, runner_factory, *, previous=None):
     """Use existing native ownership checks on a private manifest snapshot only."""
     data = manifest.load()
     if not data:
@@ -118,13 +118,17 @@ def observe_production_files(manifest, runner_factory):
                     status="CREATED — OWNERSHIP PROVEN", owned=True, detached=True
                 )
             except Exception as error:
-                log_exception("Production inventory", f"Slot {slot}: read-only file observation failed.", error)
                 observations[slot] = dict(
                     status="NEEDS REVIEW",
                     owned=False,
                     detached=False,
                     reason=str(error),
                 )
+                prior = previous or {}
+                prior_member = (prior.get("manifest") or {}).get("members", {}).get(slot)
+                if (prior_member != member
+                        or prior.get("observations", {}).get(slot) != observations[slot]):
+                    log_exception("Production inventory", f"Slot {slot}: read-only file observation failed.", error)
     finally:
         runner.close()
     return dict(manifest=data, observations=observations, stamps=stamps)

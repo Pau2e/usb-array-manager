@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from usb_array_manager.services.host_preparation import PreparationConfirmation
-from usb_array_manager.services.application_logging import log_event, log_exception
+from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception
 from usb_array_manager.services.host_health import (
     DIRTY_FORMAT_REVIEW,
     dirty_format_exception,
@@ -187,6 +187,10 @@ class HostPreparationThread(QThread):
 
     def run(self):
         action = "NTFS connection review" if self.connection_review is not None else "legacy identity recording" if self.identity_only else "confirmed preparation" if self.confirmation else "read-only recheck"
+        with bind_operation(action, slot=self.slot):
+            self._run_action(action)
+
+    def _run_action(self, action):
         log_event("Host preparation worker", f"Slot {self.slot}: started {action}.")
         try:
             if self.connection_review is not None:
@@ -221,6 +225,7 @@ class HostPreparationPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._busy = False
+        self._deployment_lock = ""
         self._scanning = False
         self._active_action = None
         self._rows = {}
@@ -323,8 +328,9 @@ class HostPreparationPage(QWidget):
         layout.addWidget(self.availability)
         self.capabilities = QLabel(
             "Production VHDX file creation and verification: separate Production VHDX files tab (typed confirmation).\n"
-            "Storage Spaces deployment / final volume / startup attachment:\n"
-            "NOT IMPLEMENTED IN THIS VERSION. Deployment commands remain PREVIEW ONLY."
+            "Storage Spaces mirror / final NTFS volume: separate Storage Spaces deployment tab (typed confirmation).\n"
+            "Automatic startup attachment and reboot recovery are not implemented.\n"
+            "Manual same-boot reattachment requires separate confirmation in Storage Spaces deployment."
         )
         self.capabilities.setWordWrap(True)
         layout.addWidget(self.capabilities)
@@ -427,6 +433,10 @@ class HostPreparationPage(QWidget):
         self.table.setEnabled(not busy)
         self._selection()
 
+    def set_deployment_lock(self, reason):
+        self._deployment_lock = reason
+        self._selection()
+
     def set_identity_diagnostics(self, diagnostics, recordable_slots):
         self._identity_diagnostics = diagnostics
         self._recordable_slots = set(recordable_slots)
@@ -441,7 +451,7 @@ class HostPreparationPage(QWidget):
         self._selection()
 
     def _selection(self):
-        available = not (self._busy or self._scanning or self._active_action)
+        available = not (self._busy or self._scanning or self._active_action or self._deployment_lock)
         row = self._rows.get(self.selected_slot())
         self.details.setPlainText(
             member_details(*row) if row else "Select one logical member."
@@ -482,6 +492,8 @@ class HostPreparationPage(QWidget):
         self.availability.setText(
             "Working… actions are unavailable until the current operation finishes."
             if self._busy or self._active_action
+            else self._deployment_lock
+            if self._deployment_lock
             else "Refreshing inventory… actions will become available when the scan finishes."
             if self._scanning
             else f"Selected logical slot: {self.selected_slot()}."

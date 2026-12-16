@@ -1,7 +1,265 @@
 # USB Array Manager
 
+For the maintainer reading order and offline setup, open [START_HERE.md](docs/claude-handoff/START_HERE.md). The [hardware evidence](docs/claude-handoff/HARDWARE_EVIDENCE.md) identifies the generation observed on 18 November 2026.
+
+## Version 0.8.5 — Restart / reconnect recovery
+
+Open **Backend / Deployment → Restart / reconnect recovery** to inspect the
+existing deployed array. Read-only discovery proves the original USB hosts,
+owned VHDXs and current native attachments, then verifies the same pool, virtual disk,
+recorded layout (Mirror or Simple), and final NTFS volume. Changed disk numbers or display letters never choose a target.
+Detached original members require a separate reviewed, typed human confirmation.
+Recovery never creates or replaces an array, formats, repairs or deletes files.
+Interrupted operations remain blocked for human evidence reconciliation.
+
+Start with **Inspect existing array** once. After each confirmed recovery action
+finishes or stops, the application checks the current array read-only once and
+shows the next applicable review button. It retains the previous outcome above
+the new inspection. Each attachment, continuation, log replay and volume-access
+change still needs its own review and confirmation. Switching tabs starts no
+inspection. If the automatic check fails, retry Inspect explicitly.
+
+If Windows stops the first recovery before the last member because of its exact
+suspended mirror job, inspection can offer **Review continuing verified partial
+recovery…**. This preserves the verified prefix and requires a new typed
+confirmation for the one remaining original member. Unknown jobs, uncertain
+attach intents or changed evidence remain blocked. Windows may resume its own
+background synchronization; the application issues no repair command.
+
+If every original member is verified and the same healthy NTFS volume has no
+drive letter, inspection can offer **Review restoring access to verified existing
+volume…**, including when no earlier recovery failed. This requires a separate
+`RESTORE ARRAY ACCESS` confirmation. Clean access-only plans bind the successful
+deployment and any prior successful recovery, with no pending mutation to close.
+Interrupted-recovery plans retain their original receipt reconciliation. It can
+restore only the original preferred letter when free; a currently valid different
+letter is retained. It never reattaches members, formats, repairs, recreates the
+array or takes another volume's letter. Verified final access and an intact new
+terminal receipt are required; earlier pending receipts are resolved only by the
+historical-recovery path.
+
+If native read-only inspection is blocked by pending VHDX transaction logs after
+restart, the recovery page can offer **Prepare VHDX log recovery (local copies
+only)…**. It preserves byte-exact reference backups on the PC and tests Windows
+log replay on separate disposable copies. Only after all four copy identities
+are verified can a distinct `RECOVER ARRAY VHDX LOGS` confirmation authorize
+replay on the original files. It does not attach members or recreate storage.
+The automatic status check then offers separately reviewed existing-member
+attachment. Partial or uncertain replay remains blocked; original files and
+recovery evidence are kept.
+
+Read-only commands: `usb-array-diagnostics recovery` and
+`usb-array-diagnostics disconnect-plan`. Safe disconnect is **preparation only**:
+no live detach/eject command is enabled. The array must remain connected until
+a safe hardware procedure is separately reviewed. Reboot/reconnect acceptance
+still requires a human-controlled live test; see [the v0.8.5 report](docs/v0.8.5-report.md).
+
+For completed arrays, `backend` and `summary` diagnostics use the same recovery
+reconciler and current attachment identities. `backend.recovery` preserves the
+actual recovery status; `current_array_proven` is true only for a recovered array
+without blockers. Historical deployment evidence remains unchanged.
+
+**New arrays can now select a layout** under **Backend / Deployment → Storage
+Spaces deployment**. Mirror remains the default. Changing the selector starts no
+operation; review the exact four-member plan and provide its separate typed
+confirmation before deployment.
+
+| New-array mode | Data copies | Columns | Provisioning | Planned size with four 26 GiB members |
+|---|---:|---:|---|---:|
+| Two-way mirror / RAID10-like | 2 | 2 | Fixed | 48 GiB |
+| RAID0 / Simple | 1 | 4 | Fixed | 96 GiB |
+
+Simple has no redundancy: losing one member can make the entire array unavailable.
+These fresh-plan estimates reserve 2 GiB per member. Windows must still prove
+supported capacity and the actual resulting geometry before formatting; an
+unsupported request stops without automatic resizing or mode fallback.
+
+This selector applies **only before creating a new array**. An existing array
+keeps its recorded layout and its selector stays locked. Historical Mirror plans
+using the older capacity estimate remain readable through their original
+receipt-backed recovery paths; they are not new deployment choices.
+
+To change an existing array, use **Review changing layout (erases array)…** below
+the selector. Choose the other layout and review the exact existing volume,
+members and replacement plan. **All files on that array volume will be erased.**
+Copy needed files elsewhere, close programs and Explorer windows using the volume,
+acknowledge the erasure and type exactly `Confirm` in the separate final dialog.
+The reviewed action retains the four production VHDX files and the same pool,
+replaces its virtual disk and creates a new empty NTFS volume. The resulting
+drive letter may differ; use the final verified result. This does not migrate
+files or change layout in place. A busy volume, changed identity or unresolved
+history blocks execution. Partial failure preserves evidence and requires human
+review; no retry, rollback or pool recreation runs automatically.
+
+If a confirmed layout change stops at its first removal intent but the exact old
+array still exists, reopen the idle Administrator GUI and use **Review stopped
+layout change (keep old array)…**. This read-only review must prove all original
+members and the exact healthy old pool, virtual disk, partition and NTFS volume.
+Its separate unchecked acknowledgement and literal `Confirm` authorize updating
+PC records only. The failed receipt is retained and bound to a new reconciliation
+receipt. No storage command or new layout change follows automatically. After
+that completes, request **Review changing layout (erases array)…** separately if
+you still want to erase the old volume. Missing, offline, unhealthy or changed
+objects, active/unknown jobs and later replacement stages stay blocked.
+
 A Windows desktop application that inventories connected USB storage devices,
 maps them to persistent logical slots, and safely benchmarks mounted filesystems.
+
+## Version 0.8.4 — Controlled Storage Spaces deployment
+
+The Storage Spaces deployment tab adds a human-confirmed path from four proven
+production VHDXs to a verified two-way mirror and NTFS volume. Review the exact
+members and capacity, acknowledge the operation and type its plan-specific phrase.
+The service checks actual pool membership and Mirror / 2 copies / 2 columns /
+Fixed geometry before formatting. Partial deployment retains durable recovery
+evidence and persistent attachments.
+
+Read-only deployment inspection is available through
+`py -3.12 -m usb_array_manager.diagnostics deployment`.
+See the [v0.8.4 report and manual acceptance plan](docs/v0.8.4-report.md).
+Live hardware deployment acceptance is the next human-authorized step.
+For an interrupted verified POOL_CREATED stage, use
+**Review continuation from verified existing pool…** in the same Windows boot.
+Its fresh plan and distinct CONTINUE phrase authorize only the remaining stages.
+The original failed receipt stays available and is linked to the successful
+continuation receipt. Uncertain later stages require human reconciliation.
+
+Once deployment evidence exists, legacy probes, host preparation and production
+file changes stay locked to protect its members. These locks do not indicate an
+active worker. Host inventory and saved production creation records remain
+visible; live pooled ownership/readiness is checked in the deployment workflow.
+Use **Open Storage Spaces deployment** from any backend workflow page.
+
+After the specifically recorded failed mirror-size request, **Review revised
+48 GiB mirror plan…** offers a new read-only review and distinct typed confirmation.
+It requires the same boot, exact owned files/attachments, the existing four-member
+pool with no mirror, no storage jobs and current provider capacity. It never
+reattaches missing members or recreates a missing pool. If inspection cannot find
+the pool, revision remains locked until separately authorized attachment recovery.
+
+For the recorded pre-mirror failure after a same-boot USB disconnect, **Inspect
+deployment state (read-only)** first. If the pool is missing, **Review reattaching
+the four original VHDXs…** checks all four files detached, exact file/VHDX/USB
+ownership, unchanged history, clear cleanup, no storage jobs and unrelated pools.
+A separate typed REATTACH confirmation authorizes persistent attachment only.
+The same original pool and four members must then be rediscovered and verified.
+Review the 48 GiB mirror plan separately afterward. Mixed/unowned attachments,
+reboots, partial earlier recovery and identity ambiguity require further review;
+there is no automatic retry, startup attachment, pool recreation or formatting.
+
+If read-only VHDX opening returns Access denied after a power event, the native
+adapter records bounded checksum-validated header observations and explains a
+nonzero log GUID when present. It never retries with write access: opening for
+write can itself replay the VHDX log before attachment. Inspect all four recorded
+deployment paths with `py -3.12 -m usb_array_manager.diagnostics vhdx-headers`.
+This command reads only the file identifier and redundant headers; it proves
+neither ownership, active log contents nor full integrity. A dirty image requires
+separate backup/recovery review before the existing attachment flow can proceed.
+
+The missing-pool workflow now offers **Review original VHDX log recovery…**.
+It first preserves exact-byte reference backups on C: and tests native recovery
+on separate disposable copies of all four sources. These source files stay
+read-only throughout review. The confirmation lists source file keys/hashes,
+backup paths and native copy identities. An acknowledgement and distinct
+`REPLAY VHDX LOGS ...` phrase authorize only Windows log replay on the four
+originals. Every source is revalidated and journaled before its writable
+information-only open; nothing is attached or formatted. Partial failure keeps
+all evidence and blocks retry. After **LOGS RECOVERED**, review reattaching the
+original four VHDXs separately, then review the revised 48 GiB plan.
+This limited recovery requires the original boot and no attached virtual disks
+anywhere on the host. It never detaches another image automatically.
+
+If the original attachment stopped with a fully verified prefix because the
+pool appeared before all four sources were attached, use **Review continuing
+verified partial reattachment…**. A distinct typed confirmation preserves the
+already proven attachments and authorizes only the remaining files. Staging can
+show strictly recognized missing-provider records; full verification still needs
+four real healthy members. Unknown or ambiguous attachment state remains blocked.
+Continuation requires the unchanged old receipt, current native identity and
+original boot. A failed continuation requires later human reconciliation.
+
+## Version 0.8.3 — Controlled write foundation
+
+Host preparation and production VHDX workflows retain their typed human
+confirmations and now save durable mutation receipts before dispatch. Cleanup
+journal blocks apply to host formatting and production prerequisites. Production
+verification also binds confirmation to the reviewed manifest digest.
+
+Inspect operation and recovery records with
+`py -3.12 -m usb_array_manager.diagnostics operations`. The read-only `summary`
+command includes pending operations. Receipts are stored in
+`%USERPROFILE%\Documents\USBArrayManager\mutation_operations.json` and correlate
+with the existing text and JSONL logs. Pending receipts require manual review.
+See the [v0.8.3 development report](docs/v0.8.3-report.md) for the lifecycle,
+validation and remaining recovery-interface work.
+
+When every previously recorded production file is missing, open the application
+as administrator and run the current-session four-member 8 GiB validation.
+In **Production VHDX files**, inspect the files and choose
+**Review new production set (keep history)**. Review the four current hosts,
+capacity and new paths, then type `START NEW PRODUCTION SET` to authorize creation,
+temporary verification attachment and session-owned detach. Cancel remains the
+default action. The previous manifest is retained with its digest inside the
+new manifest. New filenames use `slotN-<generation>.vhdx` on the proven Volume GUID.
+Existing files, changed evidence, collisions or pending mutations block this flow.
+
+## Version 0.8.2 — Runtime diagnostics
+
+Run a diagnostic from PowerShell with Python 3.12:
+
+    py -3.12 -m usb_array_manager.diagnostics summary
+
+An editable or regular installation also provides the equivalent
+`usb-array-diagnostics summary` command. Use the module invocation when the
+Python Scripts directory is outside PATH.
+
+| Command | Observations |
+| --- | --- |
+| `inventory` | Current Windows USB inventory and device count |
+| `identity` | Saved-to-current slot evidence, matches, conflicts and ambiguous slots |
+| `health` | Device and volume health, Windows evidence and host preparation status |
+| `cleanup` | Persisted cleanup gate, outcomes by receipt, latest recorded VHDX measurements per slot |
+| `backend` | Backend assessments, host readiness, capacity checks, production gate and current production file observations |
+| `state` | Validation of the five PC state documents with the application's own readers |
+| `summary` | State, cleanup and readiness in one observation |
+| `operations` | Durable mutation intent, verified outcomes and pending recovery records |
+
+Each valid command writes one JSON response to stdout. Exit codes are 0 for a
+completed observation, 1 for a diagnostic execution error, and 2 for an invalid
+command. Inspect `data` for domain outcomes such as `BLOCKED`, `PARTIAL` or
+`INVALID`. The envelope includes the session ID, operation ID, application
+version, available checkout revision, and paths to the matching log parts.
+Use `logs.error` to detect an unavailable log sink.
+[Diagnostic JSON schema](docs/diagnostics-v1.schema.json)
+
+The GUI and CLI store rotating UTF-8 text logs and append-only JSONL parts under
+`%USERPROFILE%\Documents\USBArrayManager\logs`. Each launch creates a unique
+session. Default part size is 10 MiB; complete events stay on one line and old
+parts are retained. Filter JSONL by `session_id` and `operation_id`. The
+`diagnostic_result` event contains the CLI's data, so its observation can also
+be read after the process exits. Nested service spans identify their service in
+`details.service`. Probe and four-member validation IDs span GUI authorization,
+worker and cleanup recording. Tracebacks accompany exceptions, and returned
+probe failures carry their domain status and cleanup outcome.
+[Event JSON schema](docs/events-v1.schema.json)
+
+Safety event types include `identity_conflict`, `cleanup_unresolved`,
+`write_target_revalidation_failed`, `detach_ownership_failed`,
+`production_authorization_blocked`, `state_revision_conflict` and
+`unexpected_device_state`. Their IDs describe observations of existing checks.
+
+| Risk class | Execution rule in v0.8.2 |
+| --- | --- |
+| `READ_ONLY` | The seven diagnostic commands may run automatically. Their output and logs are PC diagnostics. |
+| `DISPOSABLE_WRITE` | Existing temporary storage tests use their own confirmed, bounded objects. The diagnostics interface exposes zero write commands. |
+| `REAL_STORAGE_MUTATION` | Existing reviewed GUI workflows require human authorization. Diagnostic output never authorizes a mutation. |
+
+The CLI observes each PC document once per command using a read-only snapshot.
+Documents can be observed at different instants. A CLI process has its own
+session, so distinguish saved validation or a recorded production `READY` from
+current file observations and the GUI's in-memory four-member proof. The
+`inventory`, `identity`, `health`, `backend` and `summary` commands use a fresh
+Windows inventory. Reading `cleanup` and `state` requires only PC metadata.
 
 ## Version 0.8.1 — Production VHDX files
 

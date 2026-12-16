@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass
 
 from usb_array_manager.models.storage_device import StorageDevice
+from usb_array_manager.services.application_logging import safety_event
 
 PROVEN = "PROVEN MATCH"
 NO_MATCH = "NO MATCH"
@@ -240,6 +241,14 @@ def reconcile_physical(
                 + target.policy
                 + "; no conflicting/shared strong evidence.",
             )
+    if result != PROVEN:
+        conflict = result == AMBIGUOUS or any(item.conflicts for item in comparisons)
+        safety_event(
+            "identity_conflict" if conflict else "unexpected_device_state",
+            slot=slot, precondition="unique_physical_identity",
+            result=result, details={"reason": reason, "candidates": len(comparisons),
+                                    "proven_candidates": len(proven)},
+        )
     return IdentityReconciliation(
         slot,
         result,

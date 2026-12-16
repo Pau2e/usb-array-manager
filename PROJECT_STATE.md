@@ -1,8 +1,483 @@
-# USB Array Manager — Project State
+# USB Array Manager — Project history
+
+**Read checkpoints by date.** The 18 November handoff inspection recorded a 96 GiB Simple stripe and a CLEAR journal with 28 receipts and zero pending operations. The earlier initial removal intent below was subsequently reconciled. For the observed IDs, timestamps and supporting receipts, see [Hardware evidence](docs/claude-handoff/HARDWARE_EVIDENCE.md). Run the read-only diagnostics before making a decision about the live array.
+
+**Latest recorded checkpoint — 25 November 2026.** A human-approved reattachment and separate access restoration succeeded on 24 November (receipts `95896aa134a34106b5af1133db1f8ef5` and `d4500f3e265e45929da556d408dc65dc`). A read-only inspection on 25 November then found all four original VHDXs detached again, the journal CLEAR with 43 receipts and zero pending, and the status READY TO REATTACH; the reason for the detachment was not established. The recovery fix is commit `36877ec` on `development/v0.8.5`. The active checkout is `H:\UsbArray\USB_Array_Manager`.
 
 ## Current version
 
-**v0.8.1**
+**v0.8.5 — restart / reconnect recovery**
+
+### Historical checkpoint — 2026-11-18, before live reconciliation
+
+The next human-confirmed layout change passed review but stopped during locked
+volume preparation with `Ambiguous or absent: partition volume`. Lock/dismount
+can hide the old Get-Volume row. The locked guard now accepts an absent row only
+while holding the exact native Volume GUID lock, with all original pool/member,
+Spaces disk and partition proofs retained. Normal pre-lock inspection still
+requires the original healthy NTFS volume; a conflicting visible row blocks.
+
+That failed attempt created a real pending initial removal intent. Do not reset
+the state or rerun removal automatically. A separate **Review stopped layout
+change (keep old array)…** workflow proves the entire exact healthy old array,
+then requires an unchecked PC-only acknowledgement and literal `Confirm` before
+restoring the original deployment object in PC records. The original failed
+receipt stays byte-for-byte intact; a new strictly validated receipt resolves it.
+There are no native storage writes in this reconciliation. Erasure needs another
+separate layout review and confirmation. Later, offline, missing, unhealthy,
+ambiguous or busy states remain blocked; failure/interruption remains pending.
+
+Read-only metadata validation of the real record finds 26 operations and one
+pending initial REMOVE intent, with unchanged top-level PC JSON. The development
+process is not elevated; the Administrator GUI must freshly prove the old live
+array before offering its PC-only final confirmation. Earlier CLEAR/25-operation
+checkpoints below describe the state before the human's failed confirmed attempt.
+Validation results for this patch are recorded in docs/v0.8.5-report.md.
+All 1411 distinct tests from all 106 test modules passed in six isolated Windows
+processes (298/198/275/241/163/236); all six exited successfully. Focused native,
+service, GUI and receipt checks, critical Ruff, compilation and whitespace checks
+also passed. Real Administrator storage acceptance remains a separate GUI test.
+
+A second human review exposed a pooled-provider assumption: Get-DiskImage |
+Get-Disk cannot resolve an underlying member that the pool exposes only as
+PhysicalDisk. The mode-change boundary now reuses the existing pooled-safe
+prove_images check and the existing native VHDX reader for file identity, stable
+image ID, size and current physical path. PowerShell corroborates that mapping
+with Get-DiskImage and the uniquely proven PhysicalDisk, while retaining the
+final Spaces disk/partition/NTFS and protected-host checks. Member numbers never
+select the target. All 119 focused regression methods passed, including a pooled
+member mock that always rejects MSFT_Disk lookup. Details are in the report; no
+production attach, detach, offlining, removal or formatting ran during this fix.
+
+The first human mode-change review exposed an encoding compatibility defect:
+the original native IO_VERIFIED stage stores its SHA-256 as Base64, while the new
+native boundary accepted only hexadecimal. The boundary now accepts canonical
+Base64 decoding to exactly 32 bytes and the existing 64-character hexadecimal
+form, preserving the recorded text and receipt hashes. Invalid lengths, types,
+characters, whitespace, padding and noncanonical padding bits remain blocked
+before native dispatch. The same real persisted record now passes this parser
+read-only; the PC journal remains CLEAR, 25 operations, zero pending, with
+unchanged JSON files. All 85 focused native/receipt/access/service/GUI regressions
+passed, as did critical Ruff, compilation and whitespace checks. Details are in
+docs/v0.8.5-report.md; the full-suite result below predates this narrow fix.
+
+The user expanded the approved scope to a separately confirmed layout change for
+an existing completed array. The original selector remains locked; a new
+**Review changing layout (erases array)…** button opens a target choice, exact
+read-only review and a final unchecked backup/erase acknowledgement plus literal
+`Confirm`. This authorizes erasing the listed old virtual disk/NTFS volume and
+creating the new empty layout in the same proven pool, retaining all four owned
+production VHDX files. It does not preserve or migrate files from the old volume.
+
+Current physical/VHDX/native/pool/volume identities, trusted receipts and quiet
+storage jobs must be revalidated. A busy volume must block safe removal. Partial
+failure retains durable stage/identity evidence and requires manual review; no
+automatic retry, rollback, pool recreation or uncertain recovery resume is added.
+Confirmed success or failure receives one automatic read-only recovery check;
+cancelled reviews and tab switching dispatch no mutation or repeated inspection.
+
+The extension adds 64 distinct methods: 16 service, 13 native, 14 receipt and
+21 UI methods. Focused checks passed, including worker routing, both mode-change
+directions, interrupted stages, stale generation/state, final receipt failure and
+read-only permanent-log/diagnostic evidence. All 1379 distinct full-suite methods
+passed in three isolated groups (557/442/380). Critical Ruff, compilation and
+whitespace checks passed.
+The preceding 1315-method result below belongs to the earlier new-array feature.
+No real array mode change, production VHDX source write, detach or reboot is
+performed during development. Live acceptance must be separately human-approved
+after external backup of anything needed from the target volume.
+
+The real PC journal remained CLEAR with 25 operations and zero pending in a
+read-only compatibility check; its top-level JSON hashes stayed unchanged.
+Provider behavior after locked-volume offlining requires a human-controlled live
+test. Interrupted changes are not retried automatically. Embedded immutable
+history grows during repeated switches; two-direction mock acceptance does not
+prove unlimited switching or bounded journal growth.
+
+### Previous new-array layout checkpoint — 2026-11-17
+
+The user-approved extension selects Mirror or RAID0 / Simple for NEW arrays only.
+The existing M: array remains pinned to its recorded Mirror geometry. No existing
+array conversion, removal, pool recreation or member replacement workflow was
+added. Selecting a layout changes presentation only; deployment still requires
+the exact reviewed four members and a separate typed human confirmation.
+
+The shared profiles are Mirror / 2 copies / 2 columns / Fixed and Simple / 1 copy /
+4 columns / Fixed. Fresh plans reserve 2 GiB per member: four 26 GiB members plan
+48 GiB Mirror or 96 GiB Simple. Provider capacity bounds and actual queried
+geometry remain authoritative; unsupported requests stop without automatic
+shrinking. Original Mirror plans with the old 1 GiB reserve remain accepted only
+through their unchanged receipt-backed historical paths.
+
+Deployment, identity/ownership proof, final revalidation, mutation receipts and
+durable stages are shared. Simple creation omits NumberOfDataCopies, but live
+verification still requires one actual copy and four actual columns. Simple
+requires quiet storage jobs and cannot use the Mirror repair-job exception.
+Normal Simple continuation preserves its reviewed size; the historical 48 GiB
+revision and finalization paths stay Mirror-only.
+
+The new modules cover 47 focused methods: 14 deployment/profile, eight native
+adapter, 14 GUI and 11 recovery cases. Related focused regressions also passed.
+All 1315 distinct full-suite methods passed in three isolated groups
+(502/333/480), alongside critical Ruff, compilation and whitespace checks.
+Development performed no production VHDX source write,
+live deployment, reboot or detach. Manual tests require a fresh isolated test
+context and four proven unpooled test members, preserving current M: and its
+state/evidence. See docs/v0.8.5-report.md for the staged plan.
+
+The latest persisted recovery is dated 16 November at 20:56 Bangkok. It is
+historical evidence; fresh read-only recovery inspection establishes current
+availability. A compatibility check read the existing PC journal: CLEAR, 25
+operations, zero pending, 12 resolved historical operations. Top-level PC JSON
+hashes stayed unchanged; this does not constitute a new live-array test.
+
+### Previous v0.8.5 review checkpoint — 2026-11-16
+
+The original 48 GiB two-copy/two-column mirror and NTFS volume were created in
+v0.8.4. A recorded successful access restoration returned M: at 12:05 Bangkok on
+16 November, operation 90cbab80ce064de99cc5ca72e9719508. Treat that as recorded
+evidence; fresh read-only recovery inspection establishes current live state.
+
+The v0.8.5 review corrections add separately confirmed access-only restoration
+when all four original members are healthy but their volume has no letter, even
+without an earlier failed recovery. They also align backend/summary diagnostics
+with current native identities from the existing recovery reconciler. Pending or
+untrusted histories remain blocked. Development dispatches no live storage action.
+See docs/v0.8.5-report.md for architecture, evidence, validation and manual tests.
+
+The review fixes passed the full 1268-method regression suite. Final canonical
+authorization hardening also passed 21 standalone-access and seven receipt tests.
+The existing PC journal was inspected read-only and remained CLEAR with 25
+operations and zero pending; this does not replace fresh live-array inspection.
+
+### Historical v0.8.4 checkpoint — 2026-11-16
+
+The user-confirmed source log recovery succeeded for all four files in operation
+16ef3eac89714d7383990e5a83e77911. Source reattachment operation
+2828a0138de84ac5b32b3bd76819205a then stopped after REATTACH_SLOT_1 VERIFIED,
+before any Slot 2 intent. Windows rediscovered the original pool with Slot 1's
+real Storage UniqueId and three Warning/Lost Communication provider tombstones.
+The old guard incorrectly required four real member IDs at that intermediate
+stage. No mirror, partition or format was created by this attempt.
+
+The fix adds strict staged observations: live rows require current real native
+identity; missing rows are accepted only as exact historical full ObjectId/PD-GUID
+aliases with expected type/size, empty DeviceId and Lost Communication. Those
+aliases never enter member identity proof. Final success still requires all four
+real members and a healthy writable pool. Read-only inspection on the real PC
+validated the current Slot 1 native proof, exact old receipt and staged pool.
+Windows boot is still 2026-11-14T04:57:49.5000000Z.
+
+A separate typed partial-attachment continuation preserves Slot 1 and attaches
+only Slots 2–4. Its authorization and terminal receipt bind the unchanged old
+partial receipt. Failed/ambiguous intents and failed resume attempts cannot be
+retried automatically. The old partial receipt resolves only after successful
+final 48 GiB deployment, with all receipt digests revalidated. Removing either
+attachment receipt revokes later completion. No storage mutation was dispatched
+by the agent during this correction; Slot 1 remains attached pending human review.
+Next live action: reopen updated Administrator GUI, Inspect deployment state,
+then Review continuing verified partial reattachment. After ATTACHMENTS VERIFIED,
+review the revised 48 GiB plan separately. Do not rerun source log recovery.
+
+Validation passed all 1094 unique full-suite cases in three groups
+(428/335/331). The 335-case group was rerun after correcting its expected row
+order to match the adapter's canonical sort. All 32 focused attachment/resume
+cases and 21 staged-observation/UI cases passed. Static critical checks,
+compilation and whitespace checks passed. No additional storage write occurred
+on the real PC during these checks.
+
+### Previous log-recovery development checkpoints
+
+Current live blocker after the power event: the updated Administrator GUI passed
+host prerequisites but OpenVirtualDisk(GetInfoOnly=True, ReadOnly=True) returned
+Windows error 5 during reattachment review, before any attach or confirmation.
+Read-only byte inspection found two checksum-valid headers on each original
+VHDX; the current sequence is 13 and LogGuid is nonzero on all four. This is a
+possible log-replay requirement, not proof of corruption, active log entries or
+recoverability. Header observations never replace native ownership proof.
+The separate human-confirmed backup/recovery workflow is now implemented; its
+source write has not run. Do not retry opening originals writable, repair or
+replay logs automatically outside this confirmation flow.
+The new vhdx-headers read-only diagnostic captures this evidence without native
+opening or writing; generic Access denied now explains this indicator in the GUI
+and preserves structured evidence in permanent logs.
+
+Four byte-exact source backups (285,212,672 bytes total) were verified with SHA-256
+while all original files were held read-only with write/delete sharing denied.
+A separate disposable copy of Slot 1 reproduced readonly error 5, then opened
+successfully when only that disposable copy allowed backing-store writes. Its
+LogGuid became zero and the original stable VHDX ID/26 GiB size was readable;
+it was never attached. Originals, verified backups and historical receipts were
+not repaired or modified. The original four-file reattachment remains blocked.
+The observability checkpoint passed a full 1016-case run (367/394/255), followed
+by 51 focused cases covering the final shared temporary-probe path correction.
+One of those cases is new after full-suite discovery: 1017 unique cases are
+covered overall. Static checks, compilation and whitespace checks passed.
+
+The current recovery extension reuses existing host identity, cleanup, persisted
+plan/manifest fingerprints, original operation chain and same-boot gates. Review
+creates byte-exact reference backups and distinct disposable copies, verifies
+the recovered copies' stable VHDX IDs/type/size, and requires new typed GUI
+authorization. Native information-only source opens permit Windows log replay
+only after durable intent and final per-source byte/identity validation. No
+attachment, pool creation, partition, format, deletion or automatic restoration
+is included. The generic native info reader remains strictly read-only.
+An independent write-once vhdx_log_recovery.json marker binds the existing
+mutation receipt, so an erased/changed receipt cannot be forgotten. Replay does
+not resolve or rewrite original deployment/failed-continuation evidence. A
+verified replay receipt binds later explicit attachment and 48 GiB revision.
+Recovery post-SHA is required for each still-detached member before attachment;
+after attachment, current strong native/file ownership applies because headers
+can legitimately change. Incomplete recovery blocks subsequent dispatch.
+
+The real preparation adapter was exercised against all four original files with
+strict read guards; all four disposable-copy proofs passed. Original full SHA
+values match the earlier preserved backup set and no original writable open or
+source mutation was dispatched. A human must reopen the updated Administrator
+GUI and confirm source log replay, then attachment and mirror revision separately.
+
+Validation passed all 1058 full-suite cases (422/319/317 isolated groups), then
+65 focused cases against the final copy-creation pinning correction. The latter
+includes one regression added after full-suite discovery, covering 1059 unique
+cases overall. Static critical checks, compilation and whitespace checks passed.
+Independent native/service/UI reviews found no remaining blocker within this
+limited scope. Final native preparation passed for all four real source files;
+an isolated disposable working image also passed the actual strict-guard→native
+replay→guard-restoration→readonly postverification cycle. The four production
+sources, original deployment document and both old receipt digests remain
+unchanged; no source-recovery marker has been created on the real PC.
+
+The new deployment service reuses production VHDX ownership, physical identity,
+cleanup gates, revision-checked state and mutation receipts. GUI review and
+plan-specific human confirmation authorize a new pool, exact four-member
+membership, Mirror / 2 copies / 2 columns / Fixed, GPT partition and NTFS.
+Live postconditions and a disposable read/write verification precede COMPLETE.
+Persistent attachments survive application handle closure in the current
+Windows session. Partial operations retain evidence and require human review.
+
+Development uses mocked storage. The manual live-hardware acceptance plan and
+remaining work are in [the v0.8.4 report](docs/v0.8.4-report.md).
+
+Verification on 2026-11-15 covers 923 unique tests, focused deployment/receipt/UI
+regressions, static checks and compilation. Read-only live inspection confirms
+the required Storage command parameters and one healthy local subsystem.
+During development, the real deployment remained NOT DEPLOYED and all existing
+PC JSON hashes stayed unchanged.
+
+The user-authorized live attempt on 2026-11-15 reached verified POOL_CREATED,
+then stopped before mirror creation. Current state is RECOVERY REQUIRED.
+The deployment adapter had used Identifier (API version 2) for ownership;
+pool writes changed that value. Read-only inspection found the exact NTFS file
+keys, original VirtualDiskId (API version 14), sizes and VHDX types still matched
+all four authorized members. Deployment now reuses the existing stable-ID reader
+and records its namespace in new reviews. All ownership/exclusion checks remain
+required. The fix passed 23 focused tests, static checks and compilation.
+The partial pool and original deployment/operation evidence require human review
+before further storage mutation.
+
+A controlled continuation now covers a verified POOL_CREATED result from the
+original Windows boot with no later pending command. The GUI reviews the exact
+existing pool and requires a distinct CONTINUE confirmation. It reuses the
+remaining deployment stages and retains the original failed record in history.
+Successful continuation receipts cryptographically link their source evidence.
+Read-only inspection confirms the real source receipt, four current owned pool
+members, zero mirrors and the original boot. Development leaves that live state
+unchanged until the user confirms the continuation plan in the GUI.
+
+Continuation verification passed all 942 unique tests, including 14 continuation
+service regressions and GUI confirmation/duplicate-dispatch coverage. Focused
+receipt tests also cover changed or deleted source evidence after completion.
+Static checks, compilation and whitespace checks passed. An incomplete terminal
+receipt, changed history or restored old state cannot declare a successful
+continuation or authorize another dispatch.
+
+The deployment restart UI now defaults to the VHDX backend. Backend selection
+is available while idle even when deployment evidence blocks legacy probes,
+host preparation and production mutation. Actual active operations still lock
+selection. Regression tests reproduced both the frozen selector and incorrect
+startup default before the fix, then passed with legacy writes still disabled.
+All 67 focused deployment, startup, cleanup, production, batch and inventory UI
+tests passed after this correction, along with static checks and compilation.
+
+The pooled-state presentation now distinguishes a deployment safety lock from
+an active worker. Host rows show accepted inventory as observations; the
+production page loads the validated manifest through the existing pure snapshot
+model and displays four recorded creations without claiming current ownership,
+detachment or CanPool. The shared header shows the recorded deployment stage,
+and read-only navigation/inspection leads to the deployment workflow. Corrupt
+evidence stays locked and cannot retain a continuation button from an older view.
+Eight additional regressions cover restart, idle/busy/scan transitions, unavailable
+evidence, navigation and presentation performing no state/storage writes.
+They also cover failure updating every panel immediately and inspection retaining
+an existing evidence block on continuation.
+
+Latest live log review found four connected hosts, four saved production creation
+records, 129 resolved cleanup records and no new mutation dispatch or exception.
+The original pool remains at RECOVERY REQUIRED / POOL_CREATED pending human review.
+
+Verification covers 952 unique cases across the 950-case full run and the final
+eight-case presentation run (six overlapping cases, two added after review).
+Two old tests needed maintenance: restart now injects the same production
+manifest/service, and host capability wording reflects implemented v0.8.4
+deployment with deferred startup recovery. Both passed after correction; the
+255-case group containing restart also passed in full on rerun. Static checks,
+compilation and visual inspection passed. Real host/manifest/deployment/receipt
+JSON hashes stayed unchanged.
+
+The Evaluation / deployment preview subpanes now use the same recorded-deployment
+projection. Readiness, requirements, member mapping and steps show the saved pool,
+requested geometry and explicit absence of verified mirror geometry at POOL_CREATED.
+Backend switches and old plan refreshes cannot replace this with the obsolete
+blank BLOCKED / PREVIEW ONLY display. Temporary probe history is identified as
+session-only and separate from the production pool. This changes presentation
+only; all mutation and confirmation services are unchanged.
+All 42 focused presentation/header/backend/cleanup/deployment UI tests passed,
+including three new nested-pane regressions. Static checks, compilation and
+rendered screenshot review passed.
+
+The human-confirmed continuation on 2026-11-15 at 08:33 Bangkok failed in
+New-VirtualDisk with Not Supported / insufficient eligible resources. Read-only
+inspection found the same healthy four-member pool and zero virtual disks.
+Get-VirtualDiskSupportedSize reports Mirror minimum 2 GiB, maximum 48 GiB and
+2 GiB increment, while the authorized request is 50 GiB. These are provider size
+bounds, not proof that a particular 48 GiB two-column geometry will succeed.
+Deployment now checks these bounds before mirror intent/dispatch and again in
+the native command boundary. Recovery inspection exposes the bounds and reason.
+It never shrinks the authorized request automatically. The live pending mirror
+intent and both historical operations remain unchanged. A human-reviewed revised
+plan/reconciliation workflow for this later failed continuation remains required;
+the existing original-pool continuation cannot be reused for this state.
+Capacity-gate verification passed all 958 tests (277/426/255 isolated groups),
+44 focused cases, static checks and compilation. The user selected preparation
+of a revised 48 GiB plan for a new GUI confirmation; implementation of that
+explicit recovery/review flow follows this capacity checkpoint.
+
+The revised 48 GiB GUI review is implemented. It validates the original pool
+receipt plus the exact rejected continuation receipt, binds their hashes and
+current state revision, proves four source members and the existing empty pool,
+requires no storage jobs and current provider bounds, then requires a distinct
+REVISE confirmation. It reuses the five remaining production deployment stages.
+Only a durable verified terminal receipt resolves both unchanged historical
+operations; missing/tampered history, interrupted receipt or replay stays blocked.
+
+During development the user reported a power surge. Administrator GUI inspection
+then returned pool_candidates=[]; non-elevated Windows inspection also no longer
+saw the four attached virtual members. All four source VHDX paths still exist,
+host Volume GUIDs are unchanged, NTFS DirtyBitSet=False on all four, and Windows
+has not rebooted. Those observations do not prove VHDX integrity. Full native
+image inspection from the agent process was denied by Windows elevation rules.
+The user explicitly chose to retain the 48 GiB plan and stop before reattachment.
+No reattachment, pool recreation or other real storage mutation was performed.
+The GUI retains a missing-pool lock across ordinary metadata refreshes.
+Validation passed the full 974-case suite (264/299/411 isolated groups), plus
+two final missing-pool service/UI regressions after the power-event finding.
+Static checks, compilation and the rendered confirmation dialog passed.
+The live deployment document and failed operation receipt hashes are unchanged.
+
+The user subsequently authorized developing manual reattachment. The new
+attachment-only GUI flow is limited to the same boot and this proven original
+empty-pool history, with all four owned VHDXs detached. It reuses strong host/file
+ownership, state/cleanup gates and native permanent attachment. Fresh typed
+confirmation precedes revalidation and each attachment intent. No mirror/pool
+creation, partition, format, detach or deletion is part of this operation.
+The operation verifies the original pool ID and exact four-member membership,
+retains partial attachments on failure, and never retries a dispatched recovery.
+The original deployment/failed receipts remain unchanged. A separate successful
+recovery receipt binds refreshed transient object/address evidence to unchanged
+VHDX/Storage UniqueIds; 48 GiB review validates and binds that receipt afterward.
+Changes in any authorized historical receipt are now checked at each boundary,
+even if its status changes to a terminal status. No real attachment was run during
+development. The user must approve the live GUI attachment-only step.
+
+The final attachment-recovery checkpoint passed all 998 unique automated tests
+in three isolated groups (283/442/273), including 22 additions over the previous
+checkpoint. Coverage includes attachment-only dispatch, duplicate GUI requests,
+stale state/history, missing recovery receipts, partial failure and independent
+48 GiB authorization. Ruff critical checks (E9/F63/F7/F82), compilation and
+whitespace checks passed. The rendered attachment dialog was inspected. Live
+deployment and both source receipt digests remain unchanged; boot time remains
+2026-11-14T04:57:49.5000000Z. No real attachment was dispatched.
+
+### v0.8.3 checkpoint
+
+Existing human-confirmed host and production services now persist operation
+intent/outcomes, enforce the temporary cleanup gate and expose pending receipts
+through read-only diagnostics. Host formatting has an additional post-persistence
+inventory check. Production verification binds authorization to the manifest
+digest displayed during confirmation. See the [development report](docs/v0.8.3-report.md).
+
+Verification on 2026-11-09 covers all 888 discovered tests. The new-set full
+suite passed 887 tests, followed by 20 focused tests after legacy normalization,
+including the additional legacy compatibility case.
+Read-only operations inspection preserved the existing PC JSON hashes.
+
+Live new-production-generation acceptance passed with user GUI confirmation on
+2026-11-09 at 23:52:56 Bangkok time. All four 26 GiB images were created, verified
+with CanPool=True and detached cleanly. The previous manifest is preserved.
+The read-only inspection following that run found all four files owned and detached.
+Cleanup has 105 RESOLVED records and zero pending entries. Session shutdown
+completed normally at 00:16:03 on 2026-11-10 with exit code 0.
+
+On 2026-11-14 the live read-only summary found slots 1, 2 and 4 prepared.
+Windows did not report the reserved slot 3 device. Its recorded volume was
+unmounted, so the four-file ownership check could not complete. All five
+state documents validated, all 105 cleanup records were resolved and no write
+receipt was pending. The diagnostic process lacked Administrator rights.
+
+The GUI now waits for the first accepted inventory before evaluating host
+identity or invalidating saved validation. A completed empty scan still blocks
+missing members. In-progress write receipts identify the last intended command
+and mark its outcome unverified. Diagnostics also interpret older pending
+receipts this way while preserving their original bytes.
+All 889 tests passed on 2026-11-14, including startup, empty-inventory and
+interrupted-receipt regressions. Static checks and compilation passed.
+
+Later live acceptance on 2026-11-14 passed four-member temporary validation
+at 22:32 and owned production verification at 22:36:13 Bangkok time.
+All four identities and CanPool=True were proven and all attachments detached
+cleanly. Cleanup now has 117 resolved records. Shutdown at 22:37 was interrupted
+while inventory was running and lacks a successful session-end receipt.
+
+User-started host, VHDX, cleanup and benchmark workers now share a status-bar
+progress indicator, elapsed time and completion sounds with a saved Sound toggle.
+Host, validation and production operations have completion summaries.
+Success is announced after the worker exits and verified results are available.
+Background inspections retain the last visible result. Verification covered
+all 894 tests, 41 focused cases and static checks. One subprocess test initially
+lacked the test-module import path in the runner and passed with its complete
+20-test concurrency module after that environment correction.
+
+Live Host Preparation formatting acceptance and the dedicated human-reviewed
+pending-receipt resolution interface remain follow-up work.
+Interrupted receipts remain pending until reviewed.
+
+The GUI now offers a human-reviewed new generation when all previous production
+files are absent. It preserves the complete predecessor manifest and digest,
+uses distinct generation filenames, repeats host/absence/collision checks and
+calls the existing creation/verification/detach workflow after typed confirmation.
+Historical key formatting is normalized without dropping strong identity fields.
+Normal shutdown has explicit stages and an event-loop integration test.
+
+### v0.8.2 checkpoint
+
+The desktop and CLI now share versioned JSONL events and permanent rotating
+text logs. Seven read-only commands expose inventory, identity, health,
+cleanup, backend readiness, state validation and authorization summaries.
+The diagnostic service reuses GUI service decisions and correlates each JSON
+response with its durable session and operation records.
+
+Verification on 2026-11-09 covered all 861 discovered tests, including 50
+focused logging/diagnostic tests. All seven commands ran against the live
+installation. The response and event schemas validated, and all five runtime
+state documents retained their pre-check bytes. All four current hosts were
+PREPARED, the cleanup journal was clear, and the four production file
+observations required review. The standalone CLI has its own session evidence.
+
+The three presentation findings below remain open. The first two safety gates
+were addressed as v0.8.3 write-path prerequisites. See the
+[v0.8.2 development report](docs/v0.8.2-report.md) for scope and validation.
+
+### v0.8.1 checkpoint
 
 Checkpoint, 2026-11-07. Temporary performance probes completed on all four
 USB members after the GPT preparation fix. The host connection review and
@@ -12,8 +487,8 @@ The production manifest references four VHDX files missing at their saved paths.
 
 Open review findings, in priority order:
 
-1. Check the durable temporary cleanup journal before dispatching a host format.
-2. Enforce the same cleanup block on production review, creation and attachment.
+1. Addressed in v0.8.3 — check the durable temporary cleanup journal before dispatching a host format.
+2. Addressed in v0.8.3 — enforce the same cleanup block on production review, creation and attachment.
 3. Show post-format READY only after the corresponding validation receipt is saved.
 4. Offer NTFS connection review for eligible members in NEEDS REVIEW.
 5. Preserve the original NTFS Volume GUID failure when reporting a host recheck.

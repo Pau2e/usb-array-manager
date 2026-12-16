@@ -70,8 +70,9 @@ class SlotStore:
             else legacy_slot_config_path() if uses_default_path else None
         )
 
-    def reconcile(self, devices: list[StorageDevice]) -> list[StorageDevice]:
-        assignments = self._load_assignments()
+    def reconcile(self, devices: list[StorageDevice], *, persist: bool = True) -> list[StorageDevice]:
+        """Apply the same slot matching to the GUI or a read-only diagnostic."""
+        assignments = self._load_assignments(migrate=persist)
         matches = _match_assignments(devices, assignments)
         blocked = _blocked_reservations(devices, assignments, matches)
         if blocked:
@@ -120,7 +121,7 @@ class SlotStore:
             disconnected = _device_from_snapshot(record["last_known_device"])
             displayed.append(replace(disconnected, slot=slot, is_connected=False))
 
-        if changed:
+        if changed and persist:
             self._save_assignments(assignments)
 
         return sorted(
@@ -291,12 +292,13 @@ class SlotStore:
                     ambiguous.update(slot_values[value])
         return ambiguous
 
-    def _load_assignments(self) -> dict[int, dict[str, Any]]:
+    def _load_assignments(self, *, migrate: bool = True) -> dict[int, dict[str, Any]]:
         assignments = self._read_assignments(self.path)
         if assignments._revision is None and self._legacy_path is not None and self._legacy_path.exists():
             legacy = self._read_assignments(self._legacy_path)
             assignments = assignments.project(legacy, root=legacy._root)
-            self._save_assignments(assignments)
+            if migrate:
+                self._save_assignments(assignments)
         return assignments
 
     def _read_assignments(self, path: Path) -> dict[int, dict[str, Any]]:

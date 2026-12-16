@@ -52,6 +52,9 @@ from usb_array_manager.services.windows_cim import (
 )
 
 
+from usb_array_manager.services.mutation_receipts import controlled_mutation, mutation_step
+
+
 class PreparationError(RuntimeError):
     pass
 
@@ -774,6 +777,7 @@ class HostPreparationService:
             return target
 
     @logged_operation
+    @controlled_mutation
     def prepare(
         self, confirmation: PreparationConfirmation, log=lambda message: None
     ) -> StorageDevice:
@@ -785,6 +789,12 @@ class HostPreparationService:
                 raise PreparationError(
                     "Administrator rights are required before host preparation can start."
                 )
+            from usb_array_manager.services.probe_cleanup import ProbeCleanupGate
+
+            try:
+                ProbeCleanupGate(self.store).require_clear()
+            except ValueError as error:
+                raise PreparationError(str(error)) from error
             records = self.store.load()["members"]
             if any(record.get("status") in IN_PROGRESS for record in records.values()):
                 raise PreparationError(
@@ -827,6 +837,14 @@ class HostPreparationService:
             )
             log(f"Slot {slot}: FORMATTING; earlier four-member validation invalidated.")
             try:
+                # Reconcile once more after durable stage persistence, immediately before dispatch.
+                final = self.inspect(slot, self.detector())
+                if (host_key(final) != host_key(current) or health_review_key(final) != health_review_key(current)
+                        or final.disk_number != current.disk_number or final.device_path != current.device_path
+                        or final.drive_letters != current.drive_letters):
+                    raise PreparationError("Target changed during pre-write persistence; confirm again.")
+                ProbeCleanupGate(self.store).require_clear()
+                mutation_step("Format-Volume NTFS", asdict(final))
                 self.formatter.format(
                     current,
                     self.protected,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from usb_array_manager.services.production_planning import gib
-from usb_array_manager.services.application_logging import log_event, log_exception
+from usb_array_manager.services.application_logging import bind_operation, log_event, log_exception
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
@@ -25,6 +25,9 @@ from usb_array_manager.services.production_vhdx import (
     ProductionConfirmation,
     ProductionResumeConfirmation,
     ProductionResumeReview,
+    NEW_SET_PHRASE,
+    ProductionNewSetReview,
+    ProductionNewSetConfirmation,
 )
 
 
@@ -49,6 +52,10 @@ class ProductionWorker(QThread):
         self.progress.emit(dict(message=message, manifest=snapshot))
 
     def run(self):
+        with bind_operation("cleanup.recheck" if self.operation == "cleanup-recheck" else f"production.{self.operation}"):
+            self._run_action()
+
+    def _run_action(self):
         log_event("Production worker", f"Started: {self.operation}")
         try:
             result = self.function(self.report)
@@ -64,12 +71,15 @@ class ProductionConfirmationDialog(QDialog):
     def __init__(self, review, parent=None, *, verification=False):
         super().__init__(parent)
         self.review = review
+        if verification:
+            review = (str(review) + "\n\nConfirmation authorizes temporary attachment of the four proven owned files, identity/CanPool verification and detach of session-owned attachments. Persistent files are retained.")
         self.resume = isinstance(review, ProductionResumeReview)
+        self.new_set = isinstance(review, ProductionNewSetReview)
         self.required_phrase = (
-            RESUME_PHRASE if self.resume else VERIFY_PHRASE if verification else PHRASE
+            NEW_SET_PHRASE if self.new_set else RESUME_PHRASE if self.resume else VERIFY_PHRASE if verification else PHRASE
         )
         self.setWindowTitle(
-            "Resume production VHDX creation"
+            "Start a new production set" if self.new_set else "Resume production VHDX creation"
             if self.resume
             else "Verify owned production VHDXs"
             if verification
@@ -78,7 +88,7 @@ class ProductionConfirmationDialog(QDialog):
         self.resize(760, 620)
         layout = QVBoxLayout(self)
         warning = QLabel(
-            "Preserves all proven existing files. Creates ONLY reviewed missing members, then verifies and detaches all four."
+            "Keeps the old manifest in history and creates four new generation paths." if self.new_set else "Preserves all proven existing files. Creates ONLY reviewed missing members, then verifies and detaches all four."
             if self.resume
             else "Temporarily attach and verify four owned production VHDXs, then detach them."
             if verification
@@ -99,7 +109,7 @@ class ProductionConfirmationDialog(QDialog):
         layout.addWidget(self.phrase)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.execute_button = buttons.addButton(
-            "Resume missing production files"
+            "Create new production set" if self.new_set else "Resume missing production files"
             if self.resume
             else "Verify owned files"
             if verification
@@ -118,12 +128,13 @@ class ProductionConfirmationDialog(QDialog):
 
     def confirmation(self):
         return (
-            ProductionResumeConfirmation if self.resume else ProductionConfirmation
+            ProductionNewSetConfirmation if self.new_set else ProductionResumeConfirmation if self.resume else ProductionConfirmation
         )(self.review, self.phrase.text())
 
 
 class ProductionVhdxPage(QWidget):
     review_requested = Signal()
+    new_set_requested = Signal()
     resume_requested = Signal()
     inspect_requested = Signal()
     verify_requested = Signal()
@@ -131,6 +142,7 @@ class ProductionVhdxPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._busy = False
+        self._deployment_lock = ""
         self._scanning = False
         self._eligible = False
         self._hosts_ready = False
@@ -162,18 +174,21 @@ class ProductionVhdxPage(QWidget):
         self.resume_button = QPushButton("Resume production VHDX creation…")
         self.inspect_button = QPushButton("Inspect production files (read-only)")
         self.verify_button = QPushButton("Review owned production verification…")
+        self.new_set_button = QPushButton("Review new production set (keep history)…")
         for index, button in enumerate(
             (
                 self.create_button,
                 self.resume_button,
                 self.inspect_button,
                 self.verify_button,
+                self.new_set_button,
             )
         ):
             actions.addWidget(button, index // 2, index % 2)
         layout.addLayout(actions)
         self.create_button.clicked.connect(self.review_requested.emit)
         self.resume_button.clicked.connect(self.resume_requested.emit)
+        self.new_set_button.clicked.connect(self.new_set_requested.emit)
         self.inspect_button.clicked.connect(self.inspect_requested.emit)
         self.verify_button.clicked.connect(self.verify_requested.emit)
         self.progress = QLabel(
@@ -182,7 +197,9 @@ class ProductionVhdxPage(QWidget):
         self.progress.setWordWrap(True)
         layout.addWidget(self.progress)
         future = QLabel(
-            "Production deployment: PREVIEW ONLY\nStorage Spaces pool / mirrored virtual disk / final filesystem: NOT CREATED\nStartup auto-attach: NOT IMPLEMENTED"
+            "Storage Spaces pool / mirror / NTFS volume: use the Storage Spaces deployment tab.\n"
+            "Deployment requires a separate exact plan and typed confirmation.\n"
+            "Startup auto-attach: NOT IMPLEMENTED"
         )
         future.setWordWrap(True)
         layout.addWidget(future)
@@ -222,11 +239,19 @@ class ProductionVhdxPage(QWidget):
             else "production VHDXs created / found"
         )
         self.summary.setText(
+            f"Production state: {value['state']}\nCreation records unavailable; human review required."
+            if value.get("records_unavailable") else
+            f"Production state: {value['state']}\n{value.get('created', 0)}/4 creation records; "
+            "live pooled ownership and attachment are checked in Storage Spaces deployment."
+            if self._deployment_lock else
             f"Production state: {value['state']}\n{value.get('created', 0)}/4 {count_label}; "
             f"{value.get('verified', 0)}/4 verified this session; {value.get('detached', 0)}/4 detached cleanly / observed detached"
         )
         manifest = value.get("manifest", {})
         lines = [value.get("message", "")]
+        if manifest.get("previous_manifest"):
+            lines.append("Previous generation retained in manifest history: "
+                         + str(manifest["previous_manifest"].get("generation")))
         for slot, member in sorted(manifest.get("members", {}).items()):
             observation = (value.get("file_observations") or {}).get(slot)
             recorded = bool(member.get("ownership") and member.get("created_at"))
@@ -244,7 +269,7 @@ class ProductionVhdxPage(QWidget):
                 "",
                 f"Slot {slot}: {status}",
                 f"Recorded operation state: {member.get('state', 'UNKNOWN')}",
-                f"Current file decision: {(observation or {}).get('reason', 'No mismatch observed' if observation else 'Inspection pending')}",
+                f"Current file decision: {(observation or {}).get('reason', 'Use deployment inspection for pooled ownership' if self._deployment_lock else 'No mismatch observed' if observation else 'Inspection pending')}",
                 f"Physical host serial: {host.get('serial', 'UNPROVEN')}",
                 f"Physical host identity: {host.get('physical', {})}",
                 f"Authoritative host volume: {member.get('host_volume')}",
@@ -256,11 +281,21 @@ class ProductionVhdxPage(QWidget):
                 f"Last recorded CanPool: {virtual.get('can_pool', 'NOT VERIFIED')}; recorded detach: {member.get('detach')}",
             ]
         self.details.setPlainText("\n".join(lines))
-        self.raw_manifest.setPlainText(json.dumps(manifest, indent=2, sort_keys=True))
+        self.raw_manifest.setPlainText(
+            "Manifest unavailable: " + value.get("message", "Human review required.")
+            if value.get("records_unavailable") else json.dumps(manifest, indent=2, sort_keys=True)
+        )
         self._update()
 
     def set_busy(self, busy, *, scanning=False):
         self._busy, self._scanning = busy, scanning
+        self._update()
+
+    def set_deployment_lock(self, reason):
+        self._deployment_lock = reason
+        self.inspect_button.setText(
+            "Inspect deployed members (read-only)" if reason else "Inspect production files (read-only)"
+        )
         self._update()
 
     def working(self, operation):
@@ -269,6 +304,7 @@ class ProductionVhdxPage(QWidget):
             {
                 "review": "Rechecking hosts, recalculating size and checking all four collisions…",
                 "review_resume": "Re-proving existing file ownership, missing targets and common size for resume…",
+                "review_new_set": "Checking previous paths, history and new generation targets…",
                 "resume": "Resuming ONLY missing production files… existing members are preserved.",
                 "create": "Creating production VHDX files… persistent results are retained on failure.",
                 "inspect": "Inspecting manifest, hosts and file identities (read-only)…",
@@ -278,17 +314,22 @@ class ProductionVhdxPage(QWidget):
 
     def _update(self):
         available = not (self._busy or self._scanning)
+        writable = available and not self._deployment_lock
+        self.new_set_button.setEnabled(
+            writable and self._eligible and bool(self.snapshot.get("manifest"))
+            and (not self.snapshot.get("inspection_complete", False) or not self.snapshot.get("created"))
+        )
         self.create_button.setEnabled(
-            available and self._eligible and self.snapshot["state"] == "NOT CREATED"
+            writable and self._eligible and self.snapshot["state"] == "NOT CREATED"
         )
         self.inspect_button.setEnabled(available)
         self.resume_button.setEnabled(
-            available
+            writable
             and self._eligible
             and self.snapshot.get("resume_available", False)
         )
         self.verify_button.setEnabled(
-            available
+            writable
             and self.snapshot.get(
                 "verification_available", self.snapshot["state"] in {"READY", "STALE"}
             )

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from usb_array_manager.services.application_logging import logged_operation, run_logged, log_event
+from usb_array_manager.services.application_logging import logged_operation, run_logged, log_event, safety_failure
 
 from usb_array_manager.models.raid_backend import (
     NEEDS_ADMINISTRATOR,
@@ -583,6 +583,7 @@ $disks = try {
             raise VhdxProbeError("Exact VHDX write target could not be proven.") from error
         return evidence
 
+    @safety_failure("write_target_revalidation_failed", precondition="capture_owned_vhdx_write_target")
     def _capture_write_target(self, path: Path, disk: VhdxDiskInfo, *, ownership: dict | None = None) -> None:
         # Require the strongest provider identity from the capability check.
         # No fallback to the inventory number, model, size, or drive letter.
@@ -697,6 +698,7 @@ $request.expected.volume_path=$target.Evidence.volume_path
         self._write_targets[str(path).casefold()] = evidence
         return evidence["volume_path"]
 
+    @safety_failure("write_target_revalidation_failed", precondition="revalidate_vhdx_benchmark_volume")
     def revalidate_benchmark_target(self, path: Path) -> None:
         expected = self._expected_write_target(path)
         if not expected.get("volume_path") or not expected.get("partition_guid"):

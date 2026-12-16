@@ -20,6 +20,7 @@ from usb_array_manager.services.production_vhdx import (
     ProductionManifest,
     ProductionVhdxService,
     verify_collection,
+    digest,
 )
 from usb_array_manager.services.raid_backend import VhdxStorageSpacesBackend
 from usb_array_manager.services.slot_store import SlotStore
@@ -128,6 +129,10 @@ class FakeProductionRunner:
 
 class ProductionVhdxTests(unittest.TestCase):
     def setUp(self):
+        # Fake members use real-looking letters; the checkout's own drive must not block them.
+        patcher = patch("usb_array_manager.services.raid_backend.running_application_drives", return_value=frozenset())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -423,7 +428,7 @@ class ProductionVhdxTests(unittest.TestCase):
         )
         with self.assertRaises(ProductionError):
             restarted.verify_existing("", result["generation"])
-        restarted.verify_existing(VERIFY_PHRASE, result["generation"])
+        restarted.verify_existing(VERIFY_PHRASE, result["generation"], expected_manifest_digest=digest(self.manifest.load()))
         self.assertEqual(restarted.inspect()["verified"], 4)
         self.assertEqual(len(self.runner.files), 4)
 
@@ -465,7 +470,7 @@ class ProductionVhdxTests(unittest.TestCase):
             ]
 
         self.runner.mutate_rows = renumber
-        self.service.verify_existing(VERIFY_PHRASE, generation)
+        self.service.verify_existing(VERIFY_PHRASE, generation, expected_manifest_digest=digest(self.manifest.load()))
         self.assertEqual(self.service.inspect()["verified"], 4)
 
     def test_unsafe_observation_invalidates_old_temporary_proof_until_new_validation(
